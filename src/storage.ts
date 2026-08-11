@@ -50,7 +50,14 @@ export class VectorStore {
     this.manifest = parsed;
   }
 
-  reconcile(profiles: NoteProfile[]): { pending: NoteProfile[]; removed: number; reused: number } {
+  reconcile(profiles: NoteProfile[]): {
+    pending: NoteProfile[];
+    newCount: number;
+    changedCount: number;
+    removed: number;
+    reused: number;
+  } {
+    const previous = new Map(Object.entries(this.manifest.entries));
     const current = new Map(profiles.map((profile) => [profile.path, profile]));
     const removedEntries: VectorEntry[] = [];
     for (const [notePath, entry] of Object.entries(this.manifest.entries)) {
@@ -79,9 +86,14 @@ export class VectorStore {
       reused += 1;
     }
 
+    const pending = profiles.filter((profile) => profile.meaningful && !this.manifest.entries[profile.path]);
+    const newCount = pending.filter((profile) => !previous.has(profile.path)).length;
+    const changedCount = pending.length - newCount;
     this.save();
     return {
-      pending: profiles.filter((profile) => profile.meaningful && !this.manifest.entries[profile.path]),
+      pending,
+      newCount,
+      changedCount,
       removed: removedEntries.length,
       reused
     };
