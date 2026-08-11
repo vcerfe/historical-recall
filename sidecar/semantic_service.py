@@ -49,12 +49,35 @@ def prepare_model(args: argparse.Namespace) -> int:
     output.mkdir(parents=True, exist_ok=True)
     cache = Path(args.cache_dir).resolve()
     cache.mkdir(parents=True, exist_ok=True)
+    isolated_hf_home = cache / "home"
+    isolated_xet_cache = cache / "xet"
+    isolated_hf_home.mkdir(parents=True, exist_ok=True)
+    isolated_xet_cache.mkdir(parents=True, exist_ok=True)
+    download_environment = {
+        "HF_HOME": str(isolated_hf_home),
+        "HF_HUB_CACHE": str(cache),
+        "HF_XET_CACHE": str(isolated_xet_cache),
+        "HF_HUB_DISABLE_XET": "1",
+        "HF_HUB_DOWNLOAD_TIMEOUT": "600",
+        "HF_HUB_ETAG_TIMEOUT": "30",
+    }
+    os.environ.update(download_environment)
+    from huggingface_hub import snapshot_download
+
+    print(f"downloading_model_sequentially: {args.model_id}", flush=True)
+    model_source = snapshot_download(
+        repo_id=args.model_id,
+        cache_dir=str(cache),
+        allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"],
+        max_workers=1,
+    )
+    print(f"model_download_ready: {model_source}", flush=True)
     command = [
         str(find_optimum_cli()),
         "export",
         "openvino",
         "--model",
-        args.model_id,
+        model_source,
         "--task",
         "feature-extraction",
         "--library",
@@ -66,7 +89,9 @@ def prepare_model(args: argparse.Namespace) -> int:
         str(output),
     ]
     print("export_command: " + " ".join(command))
-    completed = subprocess.run(command, check=False)
+    child_environment = os.environ.copy()
+    child_environment.update(download_environment)
+    completed = subprocess.run(command, check=False, env=child_environment)
     if completed.returncode != 0:
         raise RuntimeError(f"OpenVINO INT8 模型导出失败，退出代码 {completed.returncode}")
     if not model_xml.is_file():
