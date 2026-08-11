@@ -64,13 +64,30 @@ def prepare_model(args: argparse.Namespace) -> int:
     os.environ.update(download_environment)
     from huggingface_hub import snapshot_download
 
+    from requests.exceptions import ChunkedEncodingError, ConnectionError, Timeout
+
     print(f"downloading_model_sequentially: {args.model_id}", flush=True)
-    model_source = snapshot_download(
-        repo_id=args.model_id,
-        cache_dir=str(cache),
-        allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"],
-        max_workers=1,
-    )
+    for attempt in range(1, args.download_attempts + 1):
+        try:
+            model_source = snapshot_download(
+                repo_id=args.model_id,
+                cache_dir=str(cache),
+                allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"],
+                max_workers=1,
+            )
+            break
+        except (ChunkedEncodingError, ConnectionError, Timeout) as error:
+            if attempt >= args.download_attempts:
+                raise
+            print(
+                f"download_interrupted: attempt={attempt}/{args.download_attempts}; "
+                f"retrying_from_cache_in=3s; error={error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(3)
+    else:
+        raise RuntimeError("模型下载未返回本地快照。")
     print(f"model_download_ready: {model_source}", flush=True)
     command = [
         str(find_optimum_cli()),
@@ -329,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--model-id", default="Qwen/Qwen3-Embedding-4B")
     prepare.add_argument("--output", required=True)
     prepare.add_argument("--cache-dir", required=True)
+    prepare.add_argument("--download-attempts", type=int, default=5)
     prepare.add_argument("--force", action="store_true")
 
     check = subparsers.add_parser("doctor")

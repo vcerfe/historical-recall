@@ -42,6 +42,8 @@ Historical Recall 从历史笔记中每天选出 4 篇值得重新遇见的内�
 
 插件使用独立前缀环境，不激活或修改 Conda base 环境。模型下载、INT8 导出、环境创建和修复只会在用户点击对应操作后执行。
 
+权重按文件顺序下载；连接中断时从隔离缓存续传，默认最多尝试 5 次，并在日志中记录每次中断。侧车命令可用 `--download-attempts 1` 禁用自动续传重试。
+
 自定义环境需要安装 [`sidecar/requirements.txt`](sidecar/requirements.txt) 中的依赖，并在设置中填写该环境的 Python 可执行文件。
 
 ## 数据与隐私
