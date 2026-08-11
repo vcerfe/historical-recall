@@ -414,6 +414,7 @@ function chooseDiverse(
   const selectedPaths = new Set(selected.map((item) => item.path));
   for (const candidate of ranked) {
     if (selectedPaths.has(candidate.profile.path)) continue;
+    if (candidate.profile.importance === "D" && selected.some((item) => item.importance === "D")) continue;
     const sameTop = selected.filter((item) => topLevel(item.path) === candidate.profile.topLevel).length;
     if (!relax && sameTop >= 2) continue;
     const vector = vectors.get(candidate.profile.path);

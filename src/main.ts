@@ -16,6 +16,7 @@ import fs, { type FSWatcher } from "node:fs";
 import path from "node:path";
 import {
   buildSemanticText,
+  clipText,
   dailyWriteDecision,
   dailyRelativePath,
   extractMeaningfulBody,
@@ -439,6 +440,24 @@ export default class HistoricalRecallPlugin extends Plugin {
     ).open();
   }
 
+  confirmRepairSemanticEnvironment(): void {
+    new ConfirmActionModal(
+      this.app,
+      "修复语义环境和模型",
+      "现有模型目录会移动到带时间戳的备份目录，然后重新检查独立 Conda 环境、依赖并导出 Qwen3-Embedding-4B INT8 模型。",
+      "确认修复",
+      async () => {
+        const modelPath = this.resolveVaultPath(this.settings.modelPath);
+        if (fs.existsSync(modelPath)) {
+          const backup = `${modelPath}.backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+          fs.renameSync(modelPath, backup);
+          this.appendSemanticLog(`model_backup: ${backup}\n`);
+        }
+        await this.setupSemanticEnvironment();
+      }
+    ).open();
+  }
+
   async recordFeedback(item: Recommendation, feedback: FeedbackValue): Promise<void> {
     this.eventStore.append({ type: "feedback", path: item.path, lane: item.lane, feedback });
     this.renderViews();
@@ -524,7 +543,9 @@ export default class HistoricalRecallPlugin extends Plugin {
 
   private async scanProfiles(): Promise<NoteProfile[]> {
     const contentState = this.readContentIndexState();
-    const files = this.app.vault.getMarkdownFiles().filter((file) => !isPathExcluded(file.path, this.settings.excludedFolders));
+    const files = this.app.vault.getMarkdownFiles().filter((file) =>
+      file.name !== "内容索引.md" && !isPathExcluded(file.path, this.settings.excludedFolders)
+    );
     const profiles: NoteProfile[] = [];
     for (const file of files) {
       const content = await this.app.vault.cachedRead(file);
@@ -554,8 +575,11 @@ export default class HistoricalRecallPlugin extends Plugin {
         modifiedAt: file.stat.mtime,
         meaningful: fullMeaningfulBody.length > 0 || !temporarySummary
       };
-      const semanticText = buildSemanticText(base);
-      const digestMaterial = [semanticText, indexEntry?.hash ?? "", semanticHash(fullMeaningfulBody)].join("\n");
+      const bodyExcerpt = fullMeaningfulBody.length <= 1200
+        ? fullMeaningfulBody
+        : `${clipText(fullMeaningfulBody.slice(0, 800), 800)}\n${clipText(fullMeaningfulBody.slice(-400), 400)}`;
+      const semanticText = `${buildSemanticText(base)}${bodyExcerpt ? `\nExcerpt: ${bodyExcerpt}` : ""}`;
+      const digestMaterial = [semanticText, semanticHash(fullMeaningfulBody)].join("\n");
       profiles.push({ ...base, semanticText, semanticHash: semanticHash(digestMaterial) });
     }
     return profiles;
@@ -575,7 +599,11 @@ export default class HistoricalRecallPlugin extends Plugin {
     const statePath = this.resolveVaultPath(this.settings.contentIndexStatePath);
     if (!fs.existsSync(statePath)) return;
     this.contentStateWatcher?.close();
-    this.contentStateWatcher = fs.watch(statePath, { persistent: false }, () => this.scheduleRefresh(1500, true));
+    const stateDirectory = path.dirname(statePath);
+    const stateName = path.basename(statePath).toLocaleLowerCase();
+    this.contentStateWatcher = fs.watch(stateDirectory, { persistent: false }, (_event, fileName) => {
+      if (fileName && fileName.toString().toLocaleLowerCase() === stateName) this.scheduleRefresh(1500, true);
+    });
     this.register(() => this.contentStateWatcher?.close());
   }
 
@@ -896,6 +924,10 @@ class HistoricalRecallSettingTab extends PluginSettingTab {
       .setName("安装语义环境和模型")
       .setDesc("显式创建独立 Conda 环境、安装依赖并下载/导出 INT8 模型；不会修改 base 环境。")
       .addButton((button) => button.setButtonText("安装").setCta().onClick(() => void this.plugin.setupSemanticEnvironment()));
+    new Setting(containerEl)
+      .setName("修复语义环境和模型")
+      .setDesc("模型目录先备份再重新准备；独立 Conda 环境会重新检查依赖。")
+      .addButton((button) => button.setButtonText("备份并修复").onClick(() => this.plugin.confirmRepairSemanticEnvironment()));
     new Setting(containerEl)
       .setName("诊断环境")
       .addButton((button) => button.setButtonText("运行诊断").onClick(() => void this.plugin.diagnoseSemanticEnvironment()));

@@ -135,3 +135,34 @@ test("recent exposure excludes a note without blocking the rest of the daily set
   assert.equal(next.length, 4);
   assert.equal(next.some((item) => item.path === initial[0]!.path), false);
 });
+
+test("D notes stay within the rolling exploration cap", () => {
+  const profiles = Array.from({ length: 16 }, (_, index) => profile(index, { importance: index < 8 ? "D" : "B" }));
+  const recommendations = selectRecommendations({
+    profiles,
+    vectors: new Map(),
+    events: [],
+    date: new Date(2026, 7, 11),
+    count: 4,
+    exposureCooldownDays: 14,
+    currentDailyPath: ""
+  });
+  assert.ok(recommendations.filter((item) => item.importance === "D").length <= 1);
+  const events: RecallEvent[] = Array.from({ length: 20 }, (_, index) => ({
+    id: `exposure-${index}`,
+    type: "exposed" as const,
+    at: new Date(2026, 6, index + 1).toISOString(),
+    path: `old-${index}.md`,
+    importance: index === 19 ? "D" as const : "B" as const
+  }));
+  const capped = selectRecommendations({
+    profiles,
+    vectors: new Map(),
+    events,
+    date: new Date(2026, 7, 11),
+    count: 4,
+    exposureCooldownDays: 14,
+    currentDailyPath: ""
+  });
+  assert.equal(capped.some((item) => item.importance === "D"), false);
+});
