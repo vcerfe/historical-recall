@@ -5,7 +5,13 @@ import path from "node:path";
 import test from "node:test";
 import { collectSections, createCodexTaskPackage } from "../src/codex-export";
 import { DashScopeEmbeddingProvider } from "../src/embedding-provider";
-import { fingerprintKey, VectorStore } from "../src/storage";
+import {
+  deleteVectorIndex,
+  fingerprintKey,
+  listVectorIndexes,
+  pruneOrphanVectors,
+  VectorStore
+} from "../src/storage";
 import { SemanticSidecar } from "../src/sidecar";
 import type { NoteProfile, VectorFingerprint } from "../src/types";
 
@@ -59,9 +65,48 @@ test("vector fingerprints isolate providers and persist each completed API batch
 
     const other = { ...fingerprint, modelId: "future-embedding-model" };
     assert.notEqual(fingerprintKey(fingerprint), fingerprintKey(other));
+    assert.notEqual(fingerprintKey(fingerprint), fingerprintKey({ ...fingerprint, maxTokens: 2048 }));
+    assert.notEqual(fingerprintKey(fingerprint), fingerprintKey({ ...fingerprint, modelRevision: "revision-2" }));
     const otherStore = new VectorStore(directory, other);
     otherStore.load();
     assert.equal(otherStore.reconcile([note]).pending.length, 1);
+    assert.throws(
+      () => otherStore.applyVectors(
+        [{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }],
+        profiles,
+        fingerprintKey(fingerprint)
+      ),
+      /拒绝跨模型指纹写入/
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("vector storage inventory prunes only orphans and deletes only inactive indexes", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-storage-"));
+  try {
+    const note = profile();
+    const profiles = new Map([[note.path, note]]);
+    const activeStore = new VectorStore(directory, fingerprint);
+    activeStore.load();
+    activeStore.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }], profiles);
+    fs.writeFileSync(path.join(activeStore.storeDirectory, "orphan.f32"), Buffer.alloc(12));
+
+    const inactiveFingerprint = { ...fingerprint, modelId: "inactive-model" };
+    const inactiveStore = new VectorStore(directory, inactiveFingerprint);
+    inactiveStore.load();
+    const before = listVectorIndexes(directory, fingerprintKey(fingerprint));
+    assert.equal(before.length, 2);
+    assert.equal(before.find((item) => item.active)?.orphanFiles, 1);
+    assert.equal(pruneOrphanVectors(directory, fingerprintKey(fingerprint)), 1);
+    assert.equal(activeStore.reconcile([note]).pending.length, 0);
+    assert.throws(
+      () => deleteVectorIndex(directory, fingerprintKey(fingerprint), fingerprintKey(fingerprint)),
+      /不能删除当前/
+    );
+    deleteVectorIndex(directory, fingerprintKey(inactiveFingerprint), fingerprintKey(fingerprint));
+    assert.equal(listVectorIndexes(directory, fingerprintKey(fingerprint)).length, 1);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

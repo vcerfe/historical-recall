@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildSemanticExcerpt,
+  buildProfileHashes,
+  buildSemanticText,
   dailyRelativePath,
   dailyWriteDecision,
   extractMeaningfulBody,
@@ -38,6 +41,39 @@ function profile(index: number, overrides: Partial<NoteProfile> = {}): NoteProfi
     ...overrides
   };
 }
+
+test("semantic input v2 excludes scoring-only fields and avoids temporary-summary duplication", () => {
+  const note = profile(1, {
+    path: "Topics/路径噪声.md",
+    importance: "S",
+    summary: "临时摘要"
+  });
+  const body = `${"开".repeat(1000)}${"中".repeat(300)}${"尾".repeat(200)}`;
+  const excerpt = buildSemanticExcerpt(body, true);
+  const text = buildSemanticText(note, excerpt);
+  assert.doesNotMatch(text, /Path:/);
+  assert.doesNotMatch(text, /Importance:/);
+  assert.match(text, /Title: 旧笔记 1/);
+  assert.match(text, /Summary: 临时摘要/);
+  assert.equal(excerpt, `${"中".repeat(300)}${"尾".repeat(200)}`);
+  assert.doesNotMatch(excerpt, /开/);
+});
+
+test("semantic excerpt samples the beginning, middle and end of long indexed notes", () => {
+  const excerpt = buildSemanticExcerpt(
+    `${"A".repeat(800)}${"B".repeat(800)}${"C".repeat(800)}`,
+    false
+  );
+  assert.equal(excerpt.length, 1202);
+  assert.match(excerpt, /^A{400}\nB{400}\nC{400}$/);
+});
+
+test("semantic hash tracks model input while content hash tracks complete body edits", () => {
+  const before = buildProfileHashes("same model input", "完整正文版本一");
+  const after = buildProfileHashes("same model input", "完整正文版本二");
+  assert.equal(before.semanticHash, after.semanticHash);
+  assert.notEqual(before.contentHash, after.contentHash);
+});
 
 function snapshot(): DailySnapshot {
   return {

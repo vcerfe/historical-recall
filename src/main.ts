@@ -17,6 +17,7 @@ import fs, { type FSWatcher } from "node:fs";
 import path from "node:path";
 import {
   buildSemanticExcerpt,
+  buildProfileHashes,
   buildSemanticText,
   dailyWriteDecision,
   dailyRelativePath,
@@ -996,8 +997,8 @@ export default class HistoricalRecallPlugin extends Plugin {
       };
       const bodyExcerpt = buildSemanticExcerpt(fullMeaningfulBody, temporarySummary);
       const semanticText = buildSemanticText(base, bodyExcerpt);
-      const contentHash = semanticHash([semanticText, semanticHash(fullMeaningfulBody)].join("\n"));
-      profiles.push({ ...base, contentHash, semanticText, semanticHash: semanticHash(semanticText) });
+      const hashes = buildProfileHashes(semanticText, fullMeaningfulBody);
+      profiles.push({ ...base, ...hashes, semanticText });
     }
     return profiles;
   }
@@ -1621,7 +1622,17 @@ class ConfirmActionModal extends Modal {
     const actions = this.contentEl.createDiv({ cls: "historical-recall-actions" });
     actions.createEl("button", { text: "取消" }).onclick = () => this.close();
     const confirm = actions.createEl("button", { text: this.confirmText, cls: "mod-warning" });
-    confirm.onclick = () => { this.close(); void this.onConfirm(); };
+    confirm.onclick = async () => {
+      confirm.disabled = true;
+      try {
+        await this.onConfirm();
+        this.close();
+      } catch (error) {
+        confirm.disabled = false;
+        console.error(`Historical Recall action failed: ${this.title}`, error);
+        new Notice(`${this.title}失败：${errorMessage(error)}`, 10_000);
+      }
+    };
   }
 }
 

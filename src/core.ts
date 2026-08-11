@@ -96,6 +96,16 @@ export function semanticHash(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+export function buildProfileHashes(semanticText: string, fullMeaningfulBody: string): {
+  semanticHash: string;
+  contentHash: string;
+} {
+  return {
+    semanticHash: semanticHash(semanticText),
+    contentHash: semanticHash([semanticText, semanticHash(fullMeaningfulBody)].join("\n"))
+  };
+}
+
 function representativeExcerpt(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const segment = Math.floor(maxChars / 3);
