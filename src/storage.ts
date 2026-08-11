@@ -7,6 +7,7 @@ import type {
   RecallEvent,
   SidecarVectorResult,
   VectorEntry,
+  VectorFingerprint,
   VectorManifest
 } from "./types";
 
@@ -17,28 +18,28 @@ export class VectorStore {
 
   constructor(
     private readonly runtimeDirectory: string,
-    private readonly modelId: string,
-    private readonly dimension: number
+    private readonly fingerprint: VectorFingerprint
   ) {
-    this.manifestPath = path.join(runtimeDirectory, "vectors", "manifest.json");
-    this.vectorDirectory = path.join(runtimeDirectory, "vectors", "data");
-    this.manifest = emptyManifest(modelId, dimension);
+    const namespace = fingerprintKey(fingerprint);
+    this.manifestPath = path.join(runtimeDirectory, "vector-indexes", namespace, "manifest.json");
+    this.vectorDirectory = path.join(runtimeDirectory, "vector-indexes", namespace, "data");
+    this.manifest = emptyManifest(fingerprint);
   }
 
   load(): void {
     fs.mkdirSync(this.vectorDirectory, { recursive: true });
     if (!fs.existsSync(this.manifestPath)) {
-      this.manifest = emptyManifest(this.modelId, this.dimension);
+      this.manifest = emptyManifest(this.fingerprint);
       this.save();
       return;
     }
     const parsed = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")) as VectorManifest;
-    if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== "object") {
+    if (parsed.version !== 2 || !parsed.entries || typeof parsed.entries !== "object") {
       throw new Error("语义向量清单格式无效。请使用“重建语义索引”显式重建。");
     }
-    if (parsed.modelId !== this.modelId || parsed.dimension !== this.dimension) {
+    if (fingerprintKey(parsed.fingerprint) !== fingerprintKey(this.fingerprint)) {
       throw new Error(
-        `语义向量由 ${parsed.modelId} / ${parsed.dimension} 维生成，与当前 ${this.modelId} / ${this.dimension} 维不一致。请显式重建语义索引。`
+        "语义向量指纹与当前提供者配置不一致。请切回原配置或显式重建当前索引。"
       );
     }
     this.manifest = parsed;
@@ -102,8 +103,8 @@ export class VectorStore {
     for (const result of results) {
       const profile = profiles.get(result.path);
       if (!profile || profile.semanticHash !== result.semanticHash) continue;
-      if (result.dimension !== this.dimension) {
-        throw new Error(`侧车返回 ${result.dimension} 维向量，预期为 ${this.dimension} 维。`);
+      if (result.dimension !== this.fingerprint.dimension) {
+        throw new Error(`侧车返回 ${result.dimension} 维向量，预期为 ${this.fingerprint.dimension} 维。`);
       }
       const entry: VectorEntry = {
         path: result.path,
@@ -118,6 +119,31 @@ export class VectorStore {
     }
     this.save();
     return applied;
+  }
+
+  applyVectors(results: Array<{ path: string; semanticHash: string; vector: number[] }>, profiles: Map<string, NoteProfile>): number {
+    const sidecarResults: SidecarVectorResult[] = [];
+    fs.mkdirSync(this.vectorDirectory, { recursive: true });
+    for (const result of results) {
+      const profile = profiles.get(result.path);
+      if (!profile || profile.semanticHash !== result.semanticHash) continue;
+      if (result.vector.length !== this.fingerprint.dimension) {
+        throw new Error(`API 返回 ${result.vector.length} 维向量，预期为 ${this.fingerprint.dimension} 维。`);
+      }
+      const normalized = normalizeVector(result.vector);
+      const file = vectorFileName(result.path);
+      const target = path.join(this.vectorDirectory, file);
+      const temporary = `${target}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, Buffer.from(normalized.buffer, normalized.byteOffset, normalized.byteLength));
+      fs.renameSync(temporary, target);
+      sidecarResults.push({
+        path: result.path,
+        semanticHash: result.semanticHash,
+        file,
+        dimension: normalized.length
+      });
+    }
+    return this.applyResults(sidecarResults, profiles);
   }
 
   invalidate(notePath: string): boolean {
@@ -135,7 +161,7 @@ export class VectorStore {
       fs.renameSync(vectorRoot, backup);
     }
     fs.mkdirSync(this.vectorDirectory, { recursive: true });
-    this.manifest = emptyManifest(this.modelId, this.dimension);
+    this.manifest = emptyManifest(this.fingerprint);
     this.save();
     return backup;
   }
@@ -242,6 +268,30 @@ export function atomicWriteJson(filePath: string, value: unknown): void {
   fs.renameSync(temporary, filePath);
 }
 
-function emptyManifest(modelId: string, dimension: number): VectorManifest {
-  return { version: 1, modelId, dimension, entries: {}, updatedAt: new Date().toISOString() };
+export function fingerprintKey(fingerprint: VectorFingerprint): string {
+  const stable = JSON.stringify({
+    provider: fingerprint.provider,
+    modelId: fingerprint.modelId,
+    dimension: fingerprint.dimension,
+    endpoint: fingerprint.endpoint,
+    inputSchemaVersion: fingerprint.inputSchemaVersion,
+    textType: fingerprint.textType,
+    normalization: fingerprint.normalization
+  });
+  return createHash("sha256").update(stable, "utf8").digest("hex").slice(0, 20);
+}
+
+function normalizeVector(values: number[]): Float32Array {
+  let squared = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) throw new Error("向量包含非有限数值。");
+    squared += value * value;
+  }
+  const norm = Math.sqrt(squared);
+  if (!Number.isFinite(norm) || norm === 0) throw new Error("向量范数无效。");
+  return Float32Array.from(values, (value) => value / norm);
+}
+
+function emptyManifest(fingerprint: VectorFingerprint): VectorManifest {
+  return { version: 2, fingerprint, entries: {}, updatedAt: new Date().toISOString() };
 }

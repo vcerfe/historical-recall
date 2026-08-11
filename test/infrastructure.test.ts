@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { collectSections, createCodexTaskPackage } from "../src/codex-export";
+import { DashScopeEmbeddingProvider } from "../src/embedding-provider";
+import { fingerprintKey, VectorStore } from "../src/storage";
+import type { NoteProfile, VectorFingerprint } from "../src/types";
+
+const fingerprint: VectorFingerprint = {
+  provider: "dashscope-api",
+  modelId: "qwen3.7-text-embedding",
+  dimension: 3,
+  endpoint: "https://example.invalid/compatible-mode/v1",
+  inputSchemaVersion: 1,
+  textType: "document",
+  normalization: "l2-v1"
+};
+
+function profile(): NoteProfile {
+  return {
+    path: "Topics/旧观点.md",
+    title: "旧观点",
+    summary: "关于长期学习的一条判断。",
+    summaryStatus: "done",
+    temporarySummary: false,
+    importance: "A",
+    contentRole: "reflection",
+    sourceType: "original",
+    tags: ["学习"],
+    topLevel: "Topics",
+    reliableDate: "2024-01-01",
+    createdAt: 1,
+    modifiedAt: 2,
+    semanticHash: "semantic-hash",
+    semanticText: "旧观点 长期学习",
+    meaningful: true
+  };
+}
+
+test("vector fingerprints isolate providers and persist each completed API batch", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-vector-"));
+  try {
+    const store = new VectorStore(directory, fingerprint);
+    store.load();
+    const note = profile();
+    const profiles = new Map([[note.path, note]]);
+    assert.equal(store.reconcile([note]).pending.length, 1);
+    assert.equal(store.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [3, 4, 0] }], profiles), 1);
+    assert.equal(store.reconcile([note]).pending.length, 0);
+    const vector = store.loadVectors([note]).get(note.path)!;
+    assert.ok(Math.abs(vector[0]! - 0.6) < 1e-6);
+    assert.ok(Math.abs(vector[1]! - 0.8) < 1e-6);
+
+    const other = { ...fingerprint, modelId: "future-embedding-model" };
+    assert.notEqual(fingerprintKey(fingerprint), fingerprintKey(other));
+    const otherStore = new VectorStore(directory, other);
+    otherStore.load();
+    assert.equal(otherStore.reconcile([note]).pending.length, 1);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Codex package contains task, context, manifest and exact section lines", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-codex-"));
+  try {
+    const content = "# 第一节\n正文\n\n## 第二节\n证据\n";
+    assert.deepEqual(collectSections(content), [
+      { heading: "第一节", startLine: 1, endLine: 3 },
+      { heading: "第二节", startLine: 4, endLine: 6 }
+    ]);
+    const result = createCodexTaskPackage({
+      vaultRoot: "ExampleVault",
+      exportRoot: directory,
+      templateId: "viewpoint-change",
+      objective: "比较观点变化",
+      excludedFolders: ["Excluded"],
+      sources: [{ profile: profile(), content }],
+      now: new Date("2026-08-11T12:00:00.000Z")
+    });
+    assert.equal(fs.existsSync(result.taskPath), true);
+    assert.equal(fs.existsSync(result.contextPath), true);
+    assert.equal(fs.existsSync(result.manifestPath), true);
+    assert.match(fs.readFileSync(result.taskPath, "utf8"), /只进行分析，不修改、移动或删除原始笔记/);
+    assert.match(result.concisePrompt, /manifest\.json/);
+    const manifest = JSON.parse(fs.readFileSync(result.manifestPath, "utf8")) as { notes: Array<{ sections: unknown[] }> };
+    assert.equal(manifest.notes[0]!.sections.length, 2);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("DashScope provider sends one bounded batch and restores API response order", async () => {
+  let requestBody: Record<string, unknown> | null = null;
+  const provider = new DashScopeEmbeddingProvider({
+    baseUrl: "https://workspace.example/compatible-mode/v1/",
+    modelId: "qwen3.7-text-embedding",
+    dimension: 3,
+    batchSize: 20,
+    timeoutMs: 1000,
+    apiKey: "test-secret",
+    requester: async (request) => {
+      requestBody = JSON.parse(String(request.body)) as Record<string, unknown>;
+      assert.equal(request.url, "https://workspace.example/compatible-mode/v1/embeddings");
+      assert.equal(request.headers?.Authorization, "Bearer test-secret");
+      return {
+        status: 200,
+        json: {
+          data: [
+            { index: 1, embedding: [0, 1, 0] },
+            { index: 0, embedding: [1, 0, 0] }
+          ]
+        }
+      };
+    }
+  });
+  const results = await provider.encode([
+    { path: "a.md", semanticHash: "a", text: "A" },
+    { path: "b.md", semanticHash: "b", text: "B" }
+  ]);
+  assert.ok(requestBody);
+  const parsedBody = requestBody as Record<string, unknown>;
+  assert.equal(parsedBody.model, "qwen3.7-text-embedding");
+  assert.equal(parsedBody.dimensions, 3);
+  assert.deepEqual(results.map((result) => result.vector), [[1, 0, 0], [0, 1, 0]]);
+});

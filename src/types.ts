@@ -44,10 +44,21 @@ export interface VectorEntry {
   updatedAt: string;
 }
 
-export interface VectorManifest {
-  version: 1;
+export type EmbeddingProviderKind = "dashscope-api" | "local-openvino";
+
+export interface VectorFingerprint {
+  provider: EmbeddingProviderKind;
   modelId: string;
   dimension: number;
+  endpoint: string;
+  inputSchemaVersion: number;
+  textType: "document";
+  normalization: "l2-v1";
+}
+
+export interface VectorManifest {
+  version: 2;
+  fingerprint: VectorFingerprint;
   entries: Record<string, VectorEntry>;
   updatedAt: string;
 }
@@ -114,10 +125,18 @@ export interface HistoricalRecallSettings {
   excludedFolders: string[];
   recommendationCount: number;
   exposureCooldownDays: number;
-  modelId: string;
-  embeddingDimension: number;
+  embeddingProvider: EmbeddingProviderKind;
+  apiBaseUrl: string;
+  apiModelId: string;
+  apiEmbeddingDimension: number;
+  apiBatchSize: number;
+  apiRequestTimeoutMs: number;
+  apiAutoSync: boolean;
+  apiSecretId: string;
+  localModelId: string;
+  localEmbeddingDimension: number;
   maxTokens: number;
-  batchSize: number;
+  localBatchSize: number;
   idleSeconds: number;
   condaCommand: string;
   environmentMode: "managed" | "custom";
@@ -128,6 +147,7 @@ export interface HistoricalRecallSettings {
   changeDebounceMs: number;
   lastSemanticSyncAt: string;
   lastSemanticStatus: string;
+  codexExportDirectory: string;
 }
 
 export interface ScoringInput {
@@ -151,4 +171,49 @@ export interface SidecarVectorResult {
   semanticHash: string;
   file: string;
   dimension: number;
+}
+
+export interface EmbeddedVectorResult {
+  path: string;
+  semanticHash: string;
+  vector: number[];
+}
+
+export type CodexTaskTemplateId =
+  | "viewpoint-change"
+  | "topic-synthesis"
+  | "historical-evidence"
+  | "search-synthesis";
+
+export interface CodexManifestSection {
+  heading: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface CodexManifestNote {
+  path: string;
+  title: string;
+  semanticHash: string;
+  selectionReason: string;
+  summarySource: "content-index" | "temporary";
+  sections: CodexManifestSection[];
+}
+
+export interface CodexTaskManifest {
+  version: 1;
+  createdAt: string;
+  vaultRoot: string;
+  taskTemplate: CodexTaskTemplateId;
+  excludedFolders: string[];
+  notes: CodexManifestNote[];
+}
+
+export interface CodexExportResult {
+  directory: string;
+  taskPath: string;
+  contextPath: string;
+  manifestPath: string;
+  concisePrompt: string;
+  fullContext: string;
 }

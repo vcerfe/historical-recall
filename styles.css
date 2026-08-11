@@ -14,12 +14,35 @@
 .historical-recall-actions,
 .historical-recall-feedback,
 .historical-recall-heading-row,
+.historical-recall-card-title-row,
 .historical-recall-excluded-row,
 .historical-recall-suppressed-row {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.historical-recall-card-title-row {
+  align-items: flex-start;
+  display: flex;
+  gap: 8px;
+}
+
+.historical-recall-card-title-row input {
+  margin-top: 3px;
+}
+
+.historical-recall-codex {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  margin: 16px 0 12px;
+  padding: 10px;
+}
+
+.historical-recall-export-scope {
+  max-height: 240px;
+  overflow: auto;
 }
 
 .historical-recall-actions {

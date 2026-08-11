@@ -97,7 +97,10 @@ export class SemanticSidecar extends EventEmitter {
     });
     this.child.on("close", (code) => {
       clearTimeout(readyTimer);
-      const error = code === 0 ? null : new Error(`语义侧车退出，代码 ${code}。${this.stderr.trim() ? `\n${this.stderr.trim()}` : ""}`);
+      const hadPending = this.pending.size > 0;
+      const error = code === 0 && !hadPending
+        ? null
+        : new Error(`语义侧车退出，代码 ${code}。${hadPending ? "仍有未完成请求。" : ""}${this.stderr.trim() ? `\n${this.stderr.trim()}` : ""}`);
       if (error) {
         this.failReady(error);
         this.rejectAll(error);
