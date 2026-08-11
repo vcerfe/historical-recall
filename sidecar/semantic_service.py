@@ -127,7 +127,11 @@ class EmbeddingRuntime:
         self.max_tokens = max_tokens
         self.batch_size = batch_size
         self.dimension = dimension
-        self.tokenizer = AutoTokenizer.from_pretrained(str(model_path), padding_side="left")
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            str(model_path),
+            padding_side="left",
+            fix_mistral_regex=True,
+        )
         self.model = OVModelForFeatureExtraction.from_pretrained(
             str(model_path),
             device="CPU",
