@@ -145,10 +145,12 @@ export function selectRecommendations(input: ScoringInput): Recommendation[] {
   const today = localDateKey(input.date);
   const eventState = aggregateEvents(input.events, now);
   const recentDCount = input.events
-    .filter((event) => event.type === "exposed" && event.importance === "D")
-    .slice(-20).length;
+    .filter((event) => event.type === "exposed")
+    .slice(-20)
+    .filter((event) => event.importance === "D").length;
   const eligible = input.profiles.filter((profile) => {
     if (profile.path === input.currentDailyPath) return false;
+    if (now - reliableProfileTime(profile) < 14 * DAY_MS) return false;
     const state = eventState.get(profile.path);
     if (state?.outdated) return false;
     if ((state?.snoozedUntil ?? 0) > now) return false;
@@ -228,7 +230,9 @@ function aggregateEvents(events: RecallEvent[], now: number): Map<string, Aggreg
       if (event.feedback === "outdated") state.outdated = true;
       if (event.feedback === "restore") state.outdated = false;
       if (event.feedback?.startsWith("snooze-")) {
-        const days = Number(event.feedback.slice("snooze-".length));
+        const days = event.feedback === "snooze-custom"
+          ? Number(event.value)
+          : Number(event.feedback.slice("snooze-".length));
         if (Number.isFinite(days)) state.snoozedUntil = Math.max(state.snoozedUntil, at + days * DAY_MS);
       }
       if (event.feedback === "irrelevant" && event.lane) state.irrelevantLanes.add(event.lane);
@@ -470,6 +474,19 @@ export function upsertRecallBlock(content: string, block: string, replaceExistin
 
 export function hasRecallBlock(content: string): boolean {
   return content.includes(RECALL_BEGIN) && content.includes(RECALL_END);
+}
+
+export function dailyWriteDecision(
+  snapshot: Pick<DailySnapshot, "written" | "fileCtime" | "awaitingRecreation">,
+  blockExists: boolean,
+  currentFileCtime: number,
+  force: boolean
+): "write" | "already-present" | "respect-manual-removal" {
+  if (force) return "write";
+  if (blockExists) return "already-present";
+  const recreated = snapshot.awaitingRecreation || (snapshot.fileCtime !== null && snapshot.fileCtime !== currentFileCtime);
+  if (snapshot.written && !recreated) return "respect-manual-removal";
+  return "write";
 }
 
 export function clipText(text: string, maxChars: number): string {

@@ -14,6 +14,7 @@ export type FeedbackValue =
   | "snooze-3"
   | "snooze-7"
   | "snooze-30"
+  | "snooze-custom"
   | "skip";
 
 export interface NoteProfile {

@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  dailyRelativePath,
+  dailyWriteDecision,
+  extractMeaningfulBody,
+  hasRecallBlock,
+  RECALL_ANCHOR,
+  RECALL_BEGIN,
+  RECALL_END,
+  renderRecallBlock,
+  selectRecommendations,
+  stripRecallManagedBlock,
+  upsertRecallBlock
+} from "../src/core";
+import type { DailySnapshot, NoteProfile, RecallEvent } from "../src/types";
+
+function profile(index: number, overrides: Partial<NoteProfile> = {}): NoteProfile {
+  const path = `Topics/旧笔记-${index}.md`;
+  return {
+    path,
+    title: `旧笔记 ${index}`,
+    summary: `这是第 ${index} 篇历史笔记的摘要。`,
+    summaryStatus: "done",
+    temporarySummary: false,
+    importance: index % 4 === 0 ? "A" : "B",
+    contentRole: "reflection",
+    sourceType: "original",
+    tags: ["测试"],
+    topLevel: index % 2 ? "Topics" : "Projects",
+    reliableDate: `202${index % 5}-01-${String((index % 20) + 1).padStart(2, "0")}`,
+    createdAt: new Date(2020, 0, index + 1).getTime(),
+    modifiedAt: new Date(2024, 0, index + 1).getTime(),
+    semanticHash: `hash-${index}`,
+    semanticText: `semantic ${index}`,
+    meaningful: true,
+    ...overrides
+  };
+}
+
+function snapshot(): DailySnapshot {
+  return {
+    date: "2026-08-11",
+    generatedAt: "2026-08-11T00:00:00.000Z",
+    items: [{
+      path: "Topics/旧笔记.md",
+      title: "旧笔记",
+      summary: "一段摘要",
+      temporarySummary: false,
+      lane: "exploration",
+      reason: "很久没有再次遇见",
+      importance: "B",
+      score: 1
+    }],
+    written: false,
+    filePath: "Diary/2026/08/26-08-11.md",
+    fileCtime: null,
+    awaitingRecreation: false
+  };
+}
+
+test("managed recall block is completely ignored by meaningful-content detection", () => {
+  const content = `---\ntags: [日记]\n---\n\n## 待办\n- [ ] \n\n${RECALL_ANCHOR}\n\n${RECALL_BEGIN}\n## 今日回顾\n1. [[旧笔记]]\n${RECALL_END}\n`;
+  const stripped = stripRecallManagedBlock(content);
+  assert.equal(stripped.includes("今日回顾"), false);
+  assert.equal(extractMeaningfulBody(content), "");
+});
+
+test("recall block is inserted at the anchor and then replaced in place", () => {
+  const first = upsertRecallBlock(`正文\n\n${RECALL_ANCHOR}\n\n---\n`, renderRecallBlock(snapshot()), false);
+  assert.equal(hasRecallBlock(first), true);
+  assert.ok(first.indexOf(RECALL_ANCHOR) < first.indexOf(RECALL_BEGIN));
+  const replacement = renderRecallBlock({ ...snapshot(), items: [{ ...snapshot().items[0]!, title: "替换后的笔记" }] });
+  const second = upsertRecallBlock(first, replacement, true);
+  assert.match(second, /替换后的笔记/);
+  assert.equal((second.match(new RegExp(RECALL_BEGIN, "g")) ?? []).length, 1);
+});
+
+test("daily recreation restores the block but manual removal is respected", () => {
+  assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: false }, false, 100, false), "respect-manual-removal");
+  assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: false }, false, 200, false), "write");
+  assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: true }, false, 100, false), "write");
+  assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: false }, true, 100, false), "already-present");
+});
+
+test("daily path follows the configured nested format", () => {
+  assert.equal(dailyRelativePath("Diary", "YYYY/MM/YY-MM-DD", new Date(2026, 7, 11)), "Diary/2026/08/26-08-11.md");
+});
+
+test("deterministic non-semantic selection returns four diverse historical notes", () => {
+  const profiles = Array.from({ length: 12 }, (_, index) => profile(index));
+  const input = {
+    profiles,
+    vectors: new Map<string, Float32Array>(),
+    events: [] as RecallEvent[],
+    date: new Date(2026, 7, 11),
+    count: 4,
+    exposureCooldownDays: 14,
+    currentDailyPath: "Diary/2026/08/26-08-11.md"
+  };
+  const first = selectRecommendations(input);
+  const second = selectRecommendations(input);
+  assert.equal(first.length, 4);
+  assert.deepEqual(first.map((item) => item.path), second.map((item) => item.path));
+  assert.equal(new Set(first.map((item) => item.path)).size, 4);
+});
+
+test("recent exposure excludes a note without blocking the rest of the daily set", () => {
+  const profiles = Array.from({ length: 12 }, (_, index) => profile(index));
+  const initial = selectRecommendations({
+    profiles,
+    vectors: new Map(),
+    events: [],
+    date: new Date(2026, 7, 11),
+    count: 4,
+    exposureCooldownDays: 14,
+    currentDailyPath: ""
+  });
+  const events: RecallEvent[] = [{
+    id: "event-1",
+    type: "exposed",
+    at: new Date(2026, 7, 10).toISOString(),
+    path: initial[0]!.path,
+    importance: initial[0]!.importance
+  }];
+  const next = selectRecommendations({
+    profiles,
+    vectors: new Map(),
+    events,
+    date: new Date(2026, 7, 11),
+    count: 4,
+    exposureCooldownDays: 14,
+    currentDailyPath: ""
+  });
+  assert.equal(next.length, 4);
+  assert.equal(next.some((item) => item.path === initial[0]!.path), false);
+});
