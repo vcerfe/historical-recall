@@ -1,0 +1,9 @@
+{
+  "id": "historical-recall",
+  "name": "Historical Recall",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Proactively rediscover valuable historical notes in daily notes and a review panel.",
+  "author": "Historical Recall Contributors",
+  "isDesktopOnly": true
+}

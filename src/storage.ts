@@ -1,0 +1,247 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  DailyLedger,
+  NoteProfile,
+  RecallEvent,
+  SidecarVectorResult,
+  VectorEntry,
+  VectorManifest
+} from "./types";
+
+export class VectorStore {
+  private readonly manifestPath: string;
+  private readonly vectorDirectory: string;
+  private manifest: VectorManifest;
+
+  constructor(
+    private readonly runtimeDirectory: string,
+    private readonly modelId: string,
+    private readonly dimension: number
+  ) {
+    this.manifestPath = path.join(runtimeDirectory, "vectors", "manifest.json");
+    this.vectorDirectory = path.join(runtimeDirectory, "vectors", "data");
+    this.manifest = emptyManifest(modelId, dimension);
+  }
+
+  load(): void {
+    fs.mkdirSync(this.vectorDirectory, { recursive: true });
+    if (!fs.existsSync(this.manifestPath)) {
+      this.manifest = emptyManifest(this.modelId, this.dimension);
+      this.save();
+      return;
+    }
+    const parsed = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")) as VectorManifest;
+    if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== "object") {
+      throw new Error("语义向量清单格式无效。请使用“重建语义索引”显式重建。");
+    }
+    if (parsed.modelId !== this.modelId || parsed.dimension !== this.dimension) {
+      throw new Error(
+        `语义向量由 ${parsed.modelId} / ${parsed.dimension} 维生成，与当前 ${this.modelId} / ${this.dimension} 维不一致。请显式重建语义索引。`
+      );
+    }
+    this.manifest = parsed;
+  }
+
+  reconcile(profiles: NoteProfile[]): { pending: NoteProfile[]; removed: number; reused: number } {
+    const current = new Map(profiles.map((profile) => [profile.path, profile]));
+    const removedEntries: VectorEntry[] = [];
+    for (const [notePath, entry] of Object.entries(this.manifest.entries)) {
+      const profile = current.get(notePath);
+      if (!profile || profile.semanticHash !== entry.semanticHash || !this.isEntryReadable(entry)) {
+        removedEntries.push(entry);
+        delete this.manifest.entries[notePath];
+      }
+    }
+
+    let reused = 0;
+    const reusable = new Map<string, VectorEntry>();
+    for (const entry of removedEntries) {
+      if (this.isEntryReadable(entry) && !reusable.has(entry.semanticHash)) reusable.set(entry.semanticHash, entry);
+    }
+    for (const profile of profiles) {
+      if (this.manifest.entries[profile.path] || !profile.meaningful) continue;
+      const previous = reusable.get(profile.semanticHash);
+      if (!previous) continue;
+      this.manifest.entries[profile.path] = {
+        ...previous,
+        path: profile.path,
+        updatedAt: new Date().toISOString()
+      };
+      reusable.delete(profile.semanticHash);
+      reused += 1;
+    }
+
+    this.save();
+    return {
+      pending: profiles.filter((profile) => profile.meaningful && !this.manifest.entries[profile.path]),
+      removed: removedEntries.length,
+      reused
+    };
+  }
+
+  loadVectors(profiles: NoteProfile[]): Map<string, Float32Array> {
+    const vectors = new Map<string, Float32Array>();
+    for (const profile of profiles) {
+      const entry = this.manifest.entries[profile.path];
+      if (!entry || entry.semanticHash !== profile.semanticHash) continue;
+      const bytes = fs.readFileSync(path.join(this.vectorDirectory, entry.file));
+      if (bytes.byteLength !== entry.dimension * 4) {
+        throw new Error(`向量文件长度无效：${profile.path}`);
+      }
+      const copied = new Uint8Array(bytes.byteLength);
+      copied.set(bytes);
+      vectors.set(profile.path, new Float32Array(copied.buffer));
+    }
+    return vectors;
+  }
+
+  applyResults(results: SidecarVectorResult[], profiles: Map<string, NoteProfile>): number {
+    let applied = 0;
+    for (const result of results) {
+      const profile = profiles.get(result.path);
+      if (!profile || profile.semanticHash !== result.semanticHash) continue;
+      if (result.dimension !== this.dimension) {
+        throw new Error(`侧车返回 ${result.dimension} 维向量，预期为 ${this.dimension} 维。`);
+      }
+      const entry: VectorEntry = {
+        path: result.path,
+        semanticHash: result.semanticHash,
+        file: result.file,
+        dimension: result.dimension,
+        updatedAt: new Date().toISOString()
+      };
+      if (!this.isEntryReadable(entry)) throw new Error(`侧车未写出完整向量：${result.path}`);
+      this.manifest.entries[result.path] = entry;
+      applied += 1;
+    }
+    this.save();
+    return applied;
+  }
+
+  invalidate(notePath: string): boolean {
+    if (!this.manifest.entries[notePath]) return false;
+    delete this.manifest.entries[notePath];
+    this.save();
+    return true;
+  }
+
+  resetExplicitly(): string | null {
+    const vectorRoot = path.dirname(this.manifestPath);
+    let backup: string | null = null;
+    if (fs.existsSync(vectorRoot)) {
+      backup = `${vectorRoot}.backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+      fs.renameSync(vectorRoot, backup);
+    }
+    fs.mkdirSync(this.vectorDirectory, { recursive: true });
+    this.manifest = emptyManifest(this.modelId, this.dimension);
+    this.save();
+    return backup;
+  }
+
+  get count(): number {
+    return Object.keys(this.manifest.entries).length;
+  }
+
+  get storeDirectory(): string {
+    return this.vectorDirectory;
+  }
+
+  private isEntryReadable(entry: VectorEntry): boolean {
+    const filePath = path.join(this.vectorDirectory, entry.file);
+    return fs.existsSync(filePath) && fs.statSync(filePath).size === entry.dimension * 4;
+  }
+
+  private save(): void {
+    this.manifest.updatedAt = new Date().toISOString();
+    atomicWriteJson(this.manifestPath, this.manifest);
+  }
+}
+
+export class EventStore {
+  private readonly filePath: string;
+  private events: RecallEvent[] = [];
+
+  constructor(runtimeDirectory: string) {
+    this.filePath = path.join(runtimeDirectory, "events.jsonl");
+  }
+
+  load(): RecallEvent[] {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    if (!fs.existsSync(this.filePath)) {
+      fs.writeFileSync(this.filePath, "", "utf8");
+      this.events = [];
+      return this.events;
+    }
+    const lines = fs.readFileSync(this.filePath, "utf8").split(/\r?\n/);
+    this.events = lines.flatMap((line, index) => {
+      if (!line.trim()) return [];
+      try {
+        return [JSON.parse(line) as RecallEvent];
+      } catch (error) {
+        throw new Error(`回顾事件日志第 ${index + 1} 行损坏：${String(error)}`);
+      }
+    });
+    return [...this.events];
+  }
+
+  append(event: Omit<RecallEvent, "id" | "at"> & Partial<Pick<RecallEvent, "id" | "at">>): RecallEvent {
+    const complete: RecallEvent = {
+      ...event,
+      id: event.id ?? randomUUID(),
+      at: event.at ?? new Date().toISOString()
+    } as RecallEvent;
+    fs.appendFileSync(this.filePath, `${JSON.stringify(complete)}\n`, "utf8");
+    this.events.push(complete);
+    return complete;
+  }
+
+  all(): RecallEvent[] {
+    return [...this.events];
+  }
+}
+
+export class DailyLedgerStore {
+  private readonly filePath: string;
+  private ledger: DailyLedger = { version: 1, days: {} };
+
+  constructor(runtimeDirectory: string) {
+    this.filePath = path.join(runtimeDirectory, "daily-ledger.json");
+  }
+
+  load(): DailyLedger {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    if (!fs.existsSync(this.filePath)) {
+      this.save();
+      return this.ledger;
+    }
+    const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as DailyLedger;
+    if (parsed.version !== 1 || !parsed.days) throw new Error("每日回顾账本格式无效。");
+    this.ledger = parsed;
+    return this.ledger;
+  }
+
+  get value(): DailyLedger {
+    return this.ledger;
+  }
+
+  save(): void {
+    atomicWriteJson(this.filePath, this.ledger);
+  }
+}
+
+export function vectorFileName(notePath: string): string {
+  return `${createHash("sha256").update(notePath, "utf8").digest("hex")}.f32`;
+}
+
+export function atomicWriteJson(filePath: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.renameSync(temporary, filePath);
+}
+
+function emptyManifest(modelId: string, dimension: number): VectorManifest {
+  return { version: 1, modelId, dimension, entries: {}, updatedAt: new Date().toISOString() };
+}
