@@ -22,6 +22,7 @@ import {
   dailyWriteDecision,
   dailyRelativePath,
   extractMeaningfulBody,
+  formatSemanticSyncProgress,
   hasRecallBlock,
   isPathExcluded,
   isUsableIndexSummary,
@@ -139,6 +140,9 @@ export default class HistoricalRecallPlugin extends Plugin {
   private refreshTimer: number | null = null;
   private refreshRunning = false;
   private refreshAgain = false;
+  private refreshGenerateDaily = false;
+  private refreshSyncSemanticChanges = false;
+  private refreshWaiters: Array<() => void> = [];
   private semanticRunPromise: Promise<void> | null = null;
   private activeSemanticRun: SemanticRun | null = null;
   private setupRunning = false;
@@ -321,15 +325,23 @@ export default class HistoricalRecallPlugin extends Plugin {
     this.app.workspace.revealLeaf(leaf);
   }
 
-  async refreshAll(generateDaily: boolean): Promise<void> {
+  async refreshAll(generateDaily: boolean, syncSemanticChanges = true): Promise<void> {
+    this.refreshGenerateDaily ||= generateDaily;
+    this.refreshSyncSemanticChanges ||= syncSemanticChanges;
     if (this.refreshRunning) {
       this.refreshAgain = true;
+      await new Promise<void>((resolve) => this.refreshWaiters.push(resolve));
       return;
     }
     this.refreshRunning = true;
     try {
+      if (this.semanticRunPromise) await this.semanticRunPromise;
       do {
         this.refreshAgain = false;
+        const shouldGenerateDaily = this.refreshGenerateDaily;
+        const shouldSyncSemanticChanges = this.refreshSyncSemanticChanges;
+        this.refreshGenerateDaily = false;
+        this.refreshSyncSemanticChanges = false;
         this.ensureVectorStoreActive();
         const previous = this.profiles;
         const next = await this.scanProfiles();
@@ -338,15 +350,15 @@ export default class HistoricalRecallPlugin extends Plugin {
         this.pendingProfiles = reconciliation.pending;
         this.vectors = this.vectorStore.loadVectors(next);
         this.recordSubstantiveEdits(previous, this.profiles);
-        if (this.settings.embeddingProvider === "local-openvino" && this.sidecar.running && this.pendingProfiles.length) {
+        if (shouldSyncSemanticChanges && this.settings.embeddingProvider === "local-openvino" && this.sidecar.running && this.pendingProfiles.length) {
           await this.syncPendingProfiles();
-        } else if (this.settings.embeddingProvider === "dashscope-api" && this.settings.apiAutoSync && this.pendingProfiles.length) {
+        } else if (shouldSyncSemanticChanges && this.settings.embeddingProvider === "dashscope-api" && this.settings.apiAutoSync && this.pendingProfiles.length) {
           const apiKey = await this.getApiKey();
           if (apiKey) await this.syncPendingProfiles();
         }
         this.updateStatus();
         this.renderViews();
-        if (generateDaily) await this.generateToday(false);
+        if (shouldGenerateDaily) await this.generateToday(false);
       } while (this.refreshAgain);
     } catch (error) {
       this.serviceDetail = errorMessage(error);
@@ -354,11 +366,15 @@ export default class HistoricalRecallPlugin extends Plugin {
       new Notice(`历史回顾刷新失败：${errorMessage(error)}`, 10_000);
     } finally {
       this.refreshRunning = false;
+      this.refreshGenerateDaily = false;
+      this.refreshSyncSemanticChanges = false;
+      const waiters = this.refreshWaiters.splice(0);
+      for (const resolve of waiters) resolve();
     }
   }
 
   async generateToday(force: boolean): Promise<void> {
-    if (!this.initialized || !this.profiles.size) await this.refreshAll(false);
+    if ((!this.initialized || !this.profiles.size) && !this.refreshRunning) await this.refreshAll(false);
     const now = new Date();
     const date = localDateKey(now);
     let snapshot = this.ledgerStore.value.days[date];
@@ -404,7 +420,7 @@ export default class HistoricalRecallPlugin extends Plugin {
   async startSemanticService(): Promise<void> {
     if (this.settings.embeddingProvider === "dashscope-api") {
       try {
-        await this.refreshAll(false);
+        await this.refreshAll(false, false);
         await this.syncPendingProfiles();
       } catch (error) {
         this.serviceStatus = "错误";
@@ -420,7 +436,11 @@ export default class HistoricalRecallPlugin extends Plugin {
       return;
     }
     try {
-      await this.refreshAll(false);
+      await this.refreshAll(false, false);
+      if (!this.pendingProfiles.length) {
+        await this.syncPendingProfiles();
+        return;
+      }
       const pythonPath = this.resolvePythonPath();
       const modelPath = this.resolveVaultPath(this.settings.modelPath);
       this.assertSemanticRuntimeReady(pythonPath, modelPath);
@@ -439,7 +459,6 @@ export default class HistoricalRecallPlugin extends Plugin {
         dimension: this.settings.localEmbeddingDimension
       });
       await this.syncPendingProfiles();
-      new Notice(`语义服务已启动，待处理 ${this.pendingProfiles.length} 篇。`, 5000);
     } catch (error) {
       this.serviceStatus = "错误";
       this.serviceDetail = errorMessage(error);
@@ -487,6 +506,18 @@ export default class HistoricalRecallPlugin extends Plugin {
     this.ensureVectorStoreActive();
     const providerKind = this.settings.embeddingProvider;
     const local = providerKind === "local-openvino";
+    const runStore = this.vectorStore;
+    const runFingerprintKey = runStore.key;
+    const reconciliation = runStore.reconcile([...this.profiles.values()]);
+    this.pendingProfiles = reconciliation.pending;
+    if (!this.pendingProfiles.length) {
+      this.serviceStatus = local && this.sidecar.running ? "运行中" : "已同步";
+      this.serviceDetail = "语义索引已是最新，没有待处理笔记";
+      this.updateStatus();
+      this.renderViews();
+      new Notice("语义索引已是最新：没有新增或需要更新的笔记。", 6000);
+      return;
+    }
     if (local && !this.sidecar.running) throw new Error("本地语义服务尚未启动。");
     const apiKey = local ? "" : await this.getApiKey();
     const provider = local ? null : new DashScopeEmbeddingProvider({
@@ -498,8 +529,6 @@ export default class HistoricalRecallPlugin extends Plugin {
       apiKey,
       requester: requestUrl
     });
-    const runStore = this.vectorStore;
-    const runFingerprintKey = runStore.key;
     if (provider && fingerprintKey(provider.fingerprint) !== runFingerprintKey) {
       throw new Error("API 提供者指纹与当前向量存储不一致，已拒绝启动同步。");
     }
@@ -510,23 +539,17 @@ export default class HistoricalRecallPlugin extends Plugin {
       stopRequested: false
     };
     this.activeSemanticRun = run;
-    const reconciliation = run.store.reconcile([...this.profiles.values()]);
-    this.pendingProfiles = reconciliation.pending;
-    if (!this.pendingProfiles.length) {
-      this.serviceStatus = "运行中";
-      this.serviceDetail = "语义索引已同步";
-      this.updateStatus();
-      this.renderViews();
-      this.activeSemanticRun = null;
-      return;
-    }
     const initial = this.pendingProfiles.length;
+    const newCount = reconciliation.newCount;
+    const changedCount = reconciliation.changedCount;
     let appliedTotal = 0;
+    let progressNotice: Notice | null = null;
     try {
       this.serviceStatus = "正在同步";
-      this.serviceDetail = `${initial} 篇待编码`;
+      this.serviceDetail = formatSemanticSyncProgress(0, initial, newCount, changedCount);
       this.updateStatus();
       this.renderViews();
+      progressNotice = new Notice(this.serviceDetail, 0);
       while (this.pendingProfiles.length) {
         if (local && !this.sidecar.running) throw new Error("本地语义服务在队列完成前停止。");
         const size = local ? this.settings.localBatchSize : provider!.batchSize;
@@ -548,8 +571,9 @@ export default class HistoricalRecallPlugin extends Plugin {
         }
         this.vectors = run.store.loadVectors([...this.profiles.values()]);
         this.pendingProfiles = run.store.reconcile([...this.profiles.values()]).pending;
-        this.serviceDetail = `已完成 ${appliedTotal}/${initial}，剩余 ${this.pendingProfiles.length} 篇`;
-        this.appendSemanticLog(`semantic_batch provider=${this.settings.embeddingProvider} applied=${applied} total=${appliedTotal} pending=${this.pendingProfiles.length}\n`);
+        this.serviceDetail = formatSemanticSyncProgress(appliedTotal, initial, newCount, changedCount);
+        progressNotice.setMessage(this.serviceDetail);
+        this.appendSemanticLog(`semantic_batch provider=${run.provider} applied=${applied} total=${appliedTotal} pending=${this.pendingProfiles.length} new=${newCount} changed=${changedCount}\n`);
         this.updateStatus();
         this.renderViews();
         if (run.stopRequested) break;
@@ -559,6 +583,9 @@ export default class HistoricalRecallPlugin extends Plugin {
         await this.saveSettings();
         this.serviceStatus = "已暂停";
         this.serviceDetail = `已完成 ${appliedTotal}/${initial}，剩余 ${this.pendingProfiles.length} 篇`;
+        progressNotice.hide();
+        progressNotice = null;
+        new Notice(`语义索引同步已暂停：已完成 ${appliedTotal}/${initial}，剩余 ${this.pendingProfiles.length} 篇。`, 8000);
         return;
       }
       this.settings.lastSemanticSyncAt = new Date().toISOString();
@@ -566,7 +593,10 @@ export default class HistoricalRecallPlugin extends Plugin {
       await this.saveSettings();
       this.serviceStatus = local ? "运行中" : "已同步";
       this.serviceDetail = `本次更新 ${appliedTotal} 篇，剩余 ${this.pendingProfiles.length} 篇`;
-      this.appendSemanticLog(`semantic_sync provider=${this.settings.embeddingProvider} applied=${appliedTotal} pending=${this.pendingProfiles.length}\n`);
+      this.appendSemanticLog(`semantic_sync provider=${run.provider} applied=${appliedTotal} pending=${this.pendingProfiles.length} new=${newCount} changed=${changedCount}\n`);
+      progressNotice.hide();
+      progressNotice = null;
+      new Notice(`语义索引同步完成：新增 ${newCount} 篇，更新 ${changedCount} 篇，共写入 ${appliedTotal} 篇。`, 8000);
     } catch (error) {
       this.settings.lastSemanticStatus = "error";
       await this.saveSettings();
@@ -574,6 +604,7 @@ export default class HistoricalRecallPlugin extends Plugin {
       this.serviceDetail = errorMessage(error);
       throw error;
     } finally {
+      progressNotice?.hide();
       if (this.activeSemanticRun === run) this.activeSemanticRun = null;
       this.updateStatus();
       this.renderViews();
@@ -1053,12 +1084,10 @@ export default class HistoricalRecallPlugin extends Plugin {
       snapshot.fileCtime = null;
       this.ledgerStore.save();
     }
-    this.vectorStore.invalidate(normalizeVaultPath(file.path));
     this.scheduleRefresh(1000, false);
   }
 
-  private handleVaultRename(file: TAbstractFile, oldPath: string): void {
-    this.vectorStore.invalidate(normalizeVaultPath(oldPath));
+  private handleVaultRename(file: TAbstractFile, _oldPath: string): void {
     if (file instanceof TFile && file.extension === "md") this.scheduleRefresh(1000, true);
   }
 

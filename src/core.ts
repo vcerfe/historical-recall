@@ -529,6 +529,16 @@ export function clipText(text: string, maxChars: number): string {
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
+export function formatSemanticSyncProgress(
+  completed: number,
+  total: number,
+  newCount: number,
+  changedCount: number
+): string {
+  const percent = total === 0 ? 100 : Math.floor((completed / total) * 100);
+  return `语义索引同步 ${percent}% · ${completed}/${total} · 新增 ${newCount} · 更新 ${changedCount} · 剩余 ${total - completed}`;
+}
+
 export function cosine(a: Float32Array, b: Float32Array): number {
   if (a.length !== b.length || a.length === 0) return -1;
   let dot = 0;

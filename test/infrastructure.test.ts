@@ -83,6 +83,57 @@ test("vector fingerprints isolate providers and persist each completed API batch
   }
 });
 
+test("vector reconciliation queues only new or semantically changed notes and reuses renames", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-incremental-"));
+  try {
+    const store = new VectorStore(directory, fingerprint);
+    store.load();
+    const original = profile();
+    const profiles = new Map([[original.path, original]]);
+    store.applyVectors([{ path: original.path, semanticHash: original.semanticHash, vector: [1, 0, 0] }], profiles);
+
+    const unchangedBodyEdit = { ...original, contentHash: "complete-body-changed", modifiedAt: 3 };
+    assert.deepEqual(store.reconcile([unchangedBodyEdit]).pending, []);
+
+    const semanticEdit = {
+      ...unchangedBodyEdit,
+      semanticHash: "semantic-hash-v2",
+      semanticText: "旧观点 长期学习 新判断"
+    };
+    const firstEditCheck = store.reconcile([semanticEdit]);
+    assert.deepEqual(firstEditCheck.pending.map((note) => note.path), [semanticEdit.path]);
+    assert.equal(firstEditCheck.newCount, 0);
+    assert.equal(firstEditCheck.changedCount, 1);
+    const repeatedEditCheck = store.reconcile([semanticEdit]);
+    assert.equal(repeatedEditCheck.newCount, 0);
+    assert.equal(repeatedEditCheck.changedCount, 1);
+
+    const added = { ...profile(), path: "Topics/新增笔记.md", semanticHash: "new-hash" };
+    const withAdded = store.reconcile([semanticEdit, added]);
+    assert.deepEqual(withAdded.pending.map((note) => note.path).sort(), [added.path, semanticEdit.path].sort());
+    assert.equal(withAdded.newCount, 1);
+    assert.equal(withAdded.changedCount, 1);
+
+    const renamed = { ...original, path: "Topics/重命名观点.md" };
+    const renameStore = new VectorStore(path.join(directory, "rename"), fingerprint);
+    renameStore.load();
+    renameStore.applyVectors(
+      [{ path: original.path, semanticHash: original.semanticHash, vector: [0, 1, 0] }],
+      profiles
+    );
+    const renameResult = renameStore.reconcile([renamed]);
+    assert.equal(renameResult.pending.length, 0);
+    assert.equal(renameResult.reused, 1);
+    assert.deepEqual([...renameStore.loadVectors([renamed]).keys()], [renamed.path]);
+    assert.equal(fs.readdirSync(renameStore.storeDirectory).filter((file) => file.endsWith(".f32")).length, 1);
+    const deleteResult = renameStore.reconcile([]);
+    assert.equal(deleteResult.removed, 1);
+    assert.equal(fs.readdirSync(renameStore.storeDirectory).filter((file) => file.endsWith(".f32")).length, 0);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("vector storage inventory prunes only orphans and deletes only inactive indexes", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-storage-"));
   try {

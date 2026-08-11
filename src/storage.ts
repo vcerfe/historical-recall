@@ -59,42 +59,68 @@ export class VectorStore {
   } {
     const previous = new Map(Object.entries(this.manifest.entries));
     const current = new Map(profiles.map((profile) => [profile.path, profile]));
-    const removedEntries: VectorEntry[] = [];
+    const reusableEntries: VectorEntry[] = [];
+    const detachedEntries: VectorEntry[] = [];
+    let removed = 0;
+    let manifestChanged = false;
     for (const [notePath, entry] of Object.entries(this.manifest.entries)) {
       const profile = current.get(notePath);
-      if (!profile || profile.semanticHash !== entry.semanticHash || !this.isEntryReadable(entry)) {
-        removedEntries.push(entry);
+      if (!profile || !profile.meaningful) {
+        if (this.isEntryReadable(entry)) reusableEntries.push(entry);
+        detachedEntries.push(entry);
         delete this.manifest.entries[notePath];
+        removed += 1;
+        manifestChanged = true;
+        continue;
       }
+      if (profile.semanticHash !== entry.semanticHash && this.isEntryReadable(entry)) reusableEntries.push(entry);
     }
 
     let reused = 0;
     const reusable = new Map<string, VectorEntry>();
-    for (const entry of removedEntries) {
-      if (this.isEntryReadable(entry) && !reusable.has(entry.semanticHash)) reusable.set(entry.semanticHash, entry);
+    for (const entry of reusableEntries) {
+      if (!reusable.has(entry.semanticHash)) reusable.set(entry.semanticHash, entry);
     }
     for (const profile of profiles) {
       if (this.manifest.entries[profile.path] || !profile.meaningful) continue;
-      const previous = reusable.get(profile.semanticHash);
-      if (!previous) continue;
+      const source = reusable.get(profile.semanticHash);
+      if (!source) continue;
+      const targetFile = vectorFileName(profile.path);
+      if (source.file !== targetFile) {
+        fs.copyFileSync(path.join(this.vectorDirectory, source.file), path.join(this.vectorDirectory, targetFile));
+      }
       this.manifest.entries[profile.path] = {
-        ...previous,
+        ...source,
         path: profile.path,
+        file: targetFile,
         updatedAt: new Date().toISOString()
       };
       reusable.delete(profile.semanticHash);
       reused += 1;
+      manifestChanged = true;
     }
 
-    const pending = profiles.filter((profile) => profile.meaningful && !this.manifest.entries[profile.path]);
+    const pending = profiles.filter((profile) => {
+      if (!profile.meaningful) return false;
+      const entry = this.manifest.entries[profile.path];
+      return !entry || entry.semanticHash !== profile.semanticHash || !this.isEntryReadable(entry);
+    });
     const newCount = pending.filter((profile) => !previous.has(profile.path)).length;
     const changedCount = pending.length - newCount;
-    this.save();
+    if (manifestChanged) {
+      this.save();
+      const referencedFiles = new Set(Object.values(this.manifest.entries).map((entry) => entry.file));
+      for (const entry of detachedEntries) {
+        if (referencedFiles.has(entry.file)) continue;
+        const filePath = path.join(this.vectorDirectory, entry.file);
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      }
+    }
     return {
       pending,
       newCount,
       changedCount,
-      removed: removedEntries.length,
+      removed,
       reused
     };
   }
@@ -103,7 +129,7 @@ export class VectorStore {
     const vectors = new Map<string, Float32Array>();
     for (const profile of profiles) {
       const entry = this.manifest.entries[profile.path];
-      if (!entry || entry.semanticHash !== profile.semanticHash) continue;
+      if (!entry || entry.semanticHash !== profile.semanticHash || !this.isEntryReadable(entry)) continue;
       const bytes = fs.readFileSync(path.join(this.vectorDirectory, entry.file));
       if (bytes.byteLength !== entry.dimension * 4) {
         throw new Error(`向量文件长度无效：${profile.path}`);
@@ -167,13 +193,6 @@ export class VectorStore {
       });
     }
     return this.applyResults(sidecarResults, profiles, expectedFingerprintKey);
-  }
-
-  invalidate(notePath: string): boolean {
-    if (!this.manifest.entries[notePath]) return false;
-    delete this.manifest.entries[notePath];
-    this.save();
-    return true;
   }
 
   resetExplicitly(): string | null {

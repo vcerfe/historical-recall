@@ -7,6 +7,7 @@ import {
   dailyRelativePath,
   dailyWriteDecision,
   extractMeaningfulBody,
+  formatSemanticSyncProgress,
   hasRecallBlock,
   RECALL_ANCHOR,
   RECALL_BEGIN,
@@ -73,6 +74,17 @@ test("semantic hash tracks model input while content hash tracks complete body e
   const after = buildProfileHashes("same model input", "完整正文版本二");
   assert.equal(before.semanticHash, after.semanticHash);
   assert.notEqual(before.contentHash, after.contentHash);
+});
+
+test("semantic sync progress reports completion ratio and incremental queue composition", () => {
+  assert.equal(
+    formatSemanticSyncProgress(2, 5, 3, 2),
+    "语义索引同步 40% · 2/5 · 新增 3 · 更新 2 · 剩余 3"
+  );
+  assert.equal(
+    formatSemanticSyncProgress(0, 0, 0, 0),
+    "语义索引同步 100% · 0/0 · 新增 0 · 更新 0 · 剩余 0"
+  );
 });
 
 function snapshot(): DailySnapshot {

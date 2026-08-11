@@ -4,8 +4,37 @@ import type { EmbeddedVectorResult, SidecarEncodeItem, VectorFingerprint } from 
 
 interface EmbeddingResponse {
   data?: Array<{ embedding?: number[]; index?: number }>;
-  error?: { message?: string };
+  error?: { message?: string; code?: string | number; type?: string };
+  code?: string | number;
   message?: string;
+  request_id?: string;
+  requestId?: string;
+}
+
+export type EmbeddingApiErrorKind =
+  | "quota-exhausted"
+  | "rate-limited"
+  | "authentication"
+  | "permission"
+  | "configuration"
+  | "server"
+  | "network"
+  | "timeout"
+  | "invalid-response"
+  | "unknown";
+
+export class EmbeddingApiError extends Error {
+  readonly name = "EmbeddingApiError";
+
+  constructor(
+    readonly kind: EmbeddingApiErrorKind,
+    message: string,
+    readonly status: number | null = null,
+    readonly code: string | null = null,
+    readonly requestId: string | null = null
+  ) {
+    super(message);
+  }
 }
 
 export interface DashScopeProviderOptions {
@@ -60,30 +89,136 @@ export class DashScopeEmbeddingProvider {
         encoding_format: "float"
       }),
       throw: false
+    }).catch((error: unknown) => {
+      throw new EmbeddingApiError(
+        "network",
+        `无法连接向量 API。请检查网络、代理、DNS 和基础 URL。底层错误：${safeDetail(error)}`
+      );
     });
-    const response = await withTimeout(request, this.options.timeoutMs, "向量 API 请求超时。");
+    const response = await withTimeout(
+      request,
+      this.options.timeoutMs,
+      new EmbeddingApiError("timeout", "向量 API 请求超时。请检查网络或增大 API 请求超时时间。")
+    );
     const body = response.json as EmbeddingResponse;
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`向量 API 请求失败（HTTP ${response.status}）：${body.error?.message ?? body.message ?? "未知错误"}`);
+      throw classifyHttpError(response.status, body);
     }
     if (!Array.isArray(body.data) || body.data.length !== items.length) {
-      throw new Error(`向量 API 返回 ${body.data?.length ?? 0} 条结果，预期 ${items.length} 条。`);
+      throw new EmbeddingApiError(
+        "invalid-response",
+        `向量 API 返回 ${body.data?.length ?? 0} 条结果，预期 ${items.length} 条。服务响应不完整，当前批次未写入。`
+      );
     }
     const byIndex = new Map(body.data.map((entry, index) => [entry.index ?? index, entry.embedding]));
     return items.map((item, index) => {
       const vector = byIndex.get(index);
       if (!Array.isArray(vector) || vector.length !== this.fingerprint.dimension) {
-        throw new Error(`向量 API 第 ${index + 1} 条结果维度无效。`);
+        throw new EmbeddingApiError(
+          "invalid-response",
+          `向量 API 第 ${index + 1} 条结果维度无效。请核对模型和向量维度，当前批次未写入。`
+        );
       }
       return { path: item.path, semanticHash: item.semanticHash, vector };
     });
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+function classifyHttpError(status: number, body: EmbeddingResponse): EmbeddingApiError {
+  const code = stringValue(body.error?.code ?? body.code);
+  const requestId = stringValue(body.request_id ?? body.requestId);
+  const detail = safeDetail(body.error?.message ?? body.message ?? "服务未返回错误详情");
+  const signature = `${code ?? ""} ${detail}`;
+  const metadata = [
+    `HTTP ${status}`,
+    code ? `code=${code}` : "",
+    requestId ? `requestId=${requestId}` : ""
+  ].filter(Boolean).join("，");
+  const suffix = `（${metadata}）服务返回：${detail}`;
+
+  if (status === 402 || isQuotaExhausted(signature)) {
+    return new EmbeddingApiError(
+      "quota-exhausted",
+      `API 额度或余额已耗尽。请前往模型服务控制台检查免费额度、账户余额和工作空间配额，恢复额度后重新同步。${suffix}`,
+      status,
+      code,
+      requestId
+    );
+  }
+  if (status === 429) {
+    return new EmbeddingApiError(
+      "rate-limited",
+      `API 请求频率受限。请等待服务商限流窗口结束后重新同步，或降低批量请求频率。${suffix}`,
+      status,
+      code,
+      requestId
+    );
+  }
+  if (status === 401) {
+    return new EmbeddingApiError(
+      "authentication",
+      `API 密钥无效或已过期。请重新保存属于当前区域和业务空间的密钥。${suffix}`,
+      status,
+      code,
+      requestId
+    );
+  }
+  if (status === 403) {
+    return new EmbeddingApiError(
+      "permission",
+      `当前 API 密钥无权访问该模型或业务空间。请检查模型授权、区域和工作空间。${suffix}`,
+      status,
+      code,
+      requestId
+    );
+  }
+  if (status === 400 || status === 404 || status === 422) {
+    return new EmbeddingApiError(
+      "configuration",
+      `向量 API 配置或请求参数无效。请检查基础 URL、模型 ID、向量维度和服务区域。${suffix}`,
+      status,
+      code,
+      requestId
+    );
+  }
+  if (status >= 500) {
+    return new EmbeddingApiError(
+      "server",
+      `向量 API 服务端发生故障。当前批次未写入，请稍后重新同步。${suffix}`,
+      status,
+      code,
+      requestId
+    );
+  }
+  return new EmbeddingApiError(
+    "unknown",
+    `向量 API 请求失败。请根据状态码、错误码和请求标识检查服务商控制台。${suffix}`,
+    status,
+    code,
+    requestId
+  );
+}
+
+function isQuotaExhausted(value: string): boolean {
+  return /insufficient[\s_-]*quota|free[\s_.-]*tier[\s_.-]*only|allocation[\s_.-]*quota|arrearage|insufficient[\s_.-]*(balance|credit)|balance[\s_.-]*(insufficient|exhausted)|credit[\s_.-]*(insufficient|exhausted)|额度.{0,8}(耗尽|不足|用完)|余额不足|欠费/i.test(value);
+}
+
+function safeDetail(value: unknown): string {
+  const text = value instanceof Error ? value.message : String(value);
+  const normalized = text.replace(/\s+/g, " ").trim();
+  return normalized.length <= 500 ? normalized : `${normalized.slice(0, 499)}…`;
+}
+
+function stringValue(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutError: Error): Promise<T> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("API 超时时间必须大于 0。");
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    const timer = setTimeout(() => reject(timeoutError), timeoutMs);
     promise.then(
       (value) => { clearTimeout(timer); resolve(value); },
       (error) => { clearTimeout(timer); reject(error); }
