@@ -91,8 +91,12 @@ export function createCodexTaskPackage(options: CreateCodexExportOptions): Codex
     contextPath,
     manifestPath,
     concisePrompt,
-    fullContext: `${task}\n\n---\n\n${context}\n\n--- manifest.json ---\n${JSON.stringify(manifest, null, 2)}\n`
+    fullContext: `${task}\n\n---\n\n${context}\n\n--- manifest.json ---\n${JSON.stringify(manifest, null, 2)}\n\n--- 原始笔记正文 ---\n\n${renderOriginalContents(options.sources)}`
   };
+}
+
+function renderOriginalContents(sources: CodexExportSource[]): string {
+  return sources.map(({ profile, content }) => `## FILE: ${profile.path}\n\n${content.trim()}\n`).join("\n---\n\n");
 }
 
 export function collectSections(content: string): CodexManifestSection[] {

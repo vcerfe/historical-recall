@@ -6,6 +6,7 @@ import {
   Notice,
   Plugin,
   PluginSettingTab,
+  requestUrl,
   Setting,
   TAbstractFile,
   TFile,
@@ -99,6 +100,7 @@ export default class HistoricalRecallPlugin extends Plugin {
   serviceStatus = "未启动";
   serviceDetail = "";
   selectedPaths = new Set<string>();
+  codexSearchQuery = "";
   lastCodexExport: CodexExportResult | null = null;
 
   private vaultPath = "";
@@ -112,6 +114,7 @@ export default class HistoricalRecallPlugin extends Plugin {
   private refreshRunning = false;
   private refreshAgain = false;
   private semanticSyncRunning = false;
+  private semanticStopRequested = false;
   private setupRunning = false;
   private initialized = false;
   private suppressModifyPaths = new Set<string>();
@@ -340,6 +343,14 @@ export default class HistoricalRecallPlugin extends Plugin {
   }
 
   async stopSemanticService(): Promise<void> {
+    if (this.settings.embeddingProvider === "dashscope-api") {
+      this.semanticStopRequested = true;
+      this.serviceStatus = "正在暂停";
+      this.serviceDetail = "当前 API 批次完成后暂停，已完成批次不会回滚";
+      this.updateStatus();
+      this.renderViews();
+      return;
+    }
     await this.sidecar.stop();
   }
 
@@ -355,7 +366,8 @@ export default class HistoricalRecallPlugin extends Plugin {
       dimension: this.settings.apiEmbeddingDimension,
       batchSize: this.settings.apiBatchSize,
       timeoutMs: this.settings.apiRequestTimeoutMs,
-      apiKey
+      apiKey,
+      requester: requestUrl
     });
     const reconciliation = this.vectorStore.reconcile([...this.profiles.values()]);
     this.pendingProfiles = reconciliation.pending;
@@ -367,6 +379,7 @@ export default class HistoricalRecallPlugin extends Plugin {
       return;
     }
     this.semanticSyncRunning = true;
+    this.semanticStopRequested = false;
     const initial = this.pendingProfiles.length;
     let appliedTotal = 0;
     try {
@@ -396,6 +409,14 @@ export default class HistoricalRecallPlugin extends Plugin {
         this.appendSemanticLog(`semantic_batch provider=${this.settings.embeddingProvider} applied=${applied} total=${appliedTotal} pending=${this.pendingProfiles.length}\n`);
         this.updateStatus();
         this.renderViews();
+        if (this.semanticStopRequested) break;
+      }
+      if (this.pendingProfiles.length) {
+        this.settings.lastSemanticStatus = "paused";
+        await this.saveSettings();
+        this.serviceStatus = "已暂停";
+        this.serviceDetail = `已完成 ${appliedTotal}/${initial}，剩余 ${this.pendingProfiles.length} 篇`;
+        return;
       }
       this.settings.lastSemanticSyncAt = new Date().toISOString();
       this.settings.lastSemanticStatus = "ok";
@@ -581,6 +602,19 @@ export default class HistoricalRecallPlugin extends Plugin {
     this.renderViews();
   }
 
+  getCodexSearchResults(): NoteProfile[] {
+    const query = this.codexSearchQuery.trim().toLocaleLowerCase();
+    if (!query) return [];
+    const terms = query.split(/\s+/).filter(Boolean);
+    return [...this.profiles.values()]
+      .filter((profile) => {
+        const haystack = [profile.title, profile.path, profile.summary, profile.tags.join(" ")].join("\n").toLocaleLowerCase();
+        return terms.every((term) => haystack.includes(term));
+      })
+      .sort((a, b) => Number(b.title.toLocaleLowerCase().includes(query)) - Number(a.title.toLocaleLowerCase().includes(query)) || a.title.localeCompare(b.title))
+      .slice(0, 30);
+  }
+
   openCodexExportModal(): void {
     const profiles = [...this.selectedPaths]
       .map((notePath) => this.profiles.get(notePath))
@@ -618,7 +652,8 @@ export default class HistoricalRecallPlugin extends Plugin {
         dimension: this.settings.apiEmbeddingDimension,
         batchSize: this.settings.apiBatchSize,
         timeoutMs: this.settings.apiRequestTimeoutMs,
-        apiKey: await this.getApiKey()
+        apiKey: await this.getApiKey(),
+        requester: requestUrl
       });
       const result = await provider.encode([{ path: "doctor.md", semanticHash: "doctor", text: "Historical note semantic index connection test." }]);
       if (result[0]?.vector.length !== this.settings.apiEmbeddingDimension) throw new Error("测试向量维度不匹配。");
@@ -999,6 +1034,31 @@ class HistoricalRecallView extends ItemView {
     const exportButton = codexActions.createEl("button", { text: "预览并导出", cls: "mod-cta" });
     exportButton.disabled = this.plugin.selectedPaths.size === 0;
     exportButton.onclick = () => this.plugin.openCodexExportModal();
+    const search = codex.createEl("input", { type: "search", cls: "historical-recall-codex-search" });
+    search.placeholder = "按标题、路径、摘要或标签筛选笔记";
+    search.value = this.plugin.codexSearchQuery;
+    const searchResults = codex.createDiv({ cls: "historical-recall-search-results" });
+    const renderSearchResults = () => {
+      searchResults.empty();
+      const matches = this.plugin.getCodexSearchResults();
+      if (this.plugin.codexSearchQuery.trim() && !matches.length) {
+        searchResults.createDiv({ text: "没有匹配笔记。", cls: "historical-recall-muted" });
+      }
+      for (const profile of matches) {
+        const row = searchResults.createEl("label", { cls: "historical-recall-search-row" });
+        const checkbox = row.createEl("input", { type: "checkbox" });
+        checkbox.checked = this.plugin.selectedPaths.has(profile.path);
+        checkbox.onchange = () => this.plugin.toggleCodexSelection(profile.path, checkbox.checked);
+        const text = row.createDiv();
+        text.createDiv({ text: profile.title });
+        text.createDiv({ text: profile.path, cls: "historical-recall-muted" });
+      }
+    };
+    search.oninput = () => {
+      this.plugin.codexSearchQuery = search.value;
+      renderSearchResults();
+    };
+    renderSearchResults();
     if (this.plugin.lastCodexExport) {
       codex.createDiv({ text: this.plugin.lastCodexExport.directory, cls: "historical-recall-muted" });
       const copyActions = codex.createDiv({ cls: "historical-recall-actions" });

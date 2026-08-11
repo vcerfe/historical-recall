@@ -1,4 +1,4 @@
-import { requestUrl, type RequestUrlParam } from "obsidian";
+import type { RequestUrlParam } from "obsidian";
 import type { EmbeddedVectorResult, SidecarEncodeItem, VectorFingerprint } from "./types";
 
 interface EmbeddingResponse {
@@ -14,7 +14,7 @@ export interface DashScopeProviderOptions {
   batchSize: number;
   timeoutMs: number;
   apiKey: string;
-  requester?: (request: RequestUrlParam) => Promise<{ status: number; json: unknown }>;
+  requester: (request: RequestUrlParam) => Promise<{ status: number; json: unknown }>;
 }
 
 export class DashScopeEmbeddingProvider {
@@ -43,8 +43,7 @@ export class DashScopeEmbeddingProvider {
   async encode(items: SidecarEncodeItem[]): Promise<EmbeddedVectorResult[]> {
     if (!items.length) return [];
     if (items.length > this.batchSize) throw new Error(`单次 API 请求超过配置的 ${this.batchSize} 条上限。`);
-    const requester = this.options.requester ?? requestUrl;
-    const request = requester({
+    const request = this.options.requester({
       url: `${this.fingerprint.endpoint}/embeddings`,
       method: "POST",
       headers: {

@@ -6,6 +6,7 @@ import test from "node:test";
 import { collectSections, createCodexTaskPackage } from "../src/codex-export";
 import { DashScopeEmbeddingProvider } from "../src/embedding-provider";
 import { fingerprintKey, VectorStore } from "../src/storage";
+import { SemanticSidecar } from "../src/sidecar";
 import type { NoteProfile, VectorFingerprint } from "../src/types";
 
 const fingerprint: VectorFingerprint = {
@@ -85,6 +86,8 @@ test("Codex package contains task, context, manifest and exact section lines", (
     assert.equal(fs.existsSync(result.manifestPath), true);
     assert.match(fs.readFileSync(result.taskPath, "utf8"), /只进行分析，不修改、移动或删除原始笔记/);
     assert.match(result.concisePrompt, /manifest\.json/);
+    assert.match(result.fullContext, /## FILE: Topics\/旧观点\.md/);
+    assert.match(result.fullContext, /第二节/);
     const manifest = JSON.parse(fs.readFileSync(result.manifestPath, "utf8")) as { notes: Array<{ sections: unknown[] }> };
     assert.equal(manifest.notes[0]!.sections.length, 2);
   } finally {
@@ -125,4 +128,32 @@ test("DashScope provider sends one bounded batch and restores API response order
   assert.equal(parsedBody.model, "qwen3.7-text-embedding");
   assert.equal(parsedBody.dimensions, 3);
   assert.deepEqual(results.map((result) => result.vector), [[1, 0, 0], [0, 1, 0]]);
+});
+
+test("local sidecar rejects an in-flight batch even when the child exits with code zero", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-sidecar-"));
+  try {
+    const scriptPath = path.join(directory, "exit-after-request.js");
+    fs.writeFileSync(scriptPath, [
+      "process.stdout.write(JSON.stringify({ event: 'ready' }) + '\\n');",
+      "process.stdin.once('data', () => process.exit(0));"
+    ].join("\n"), "utf8");
+    const sidecar = new SemanticSidecar();
+    await sidecar.start({
+      pythonPath: process.execPath,
+      scriptPath,
+      modelPath: directory,
+      vectorDirectory: directory,
+      idleSeconds: 600,
+      maxTokens: 32,
+      batchSize: 2,
+      dimension: 3
+    });
+    await assert.rejects(
+      sidecar.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+      /仍有未完成请求/
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
