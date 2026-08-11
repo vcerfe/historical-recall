@@ -31,6 +31,7 @@ export interface NoteProfile {
   reliableDate: string | null;
   createdAt: number;
   modifiedAt: number;
+  contentHash: string;
   semanticHash: string;
   semanticText: string;
   meaningful: boolean;
@@ -52,8 +53,23 @@ export interface VectorFingerprint {
   dimension: number;
   endpoint: string;
   inputSchemaVersion: number;
+  maxTokens: number | null;
+  modelRevision: string;
   textType: "document";
   normalization: "l2-v1";
+}
+
+export interface VectorIndexSummary {
+  directoryName: string;
+  fingerprintKey: string;
+  fingerprint: VectorFingerprint;
+  entries: number;
+  vectorFiles: number;
+  orphanFiles: number;
+  bytes: number;
+  updatedAt: string;
+  active: boolean;
+  backup: boolean;
 }
 
 export interface VectorManifest {

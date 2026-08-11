@@ -31,6 +31,7 @@ function profile(index: number, overrides: Partial<NoteProfile> = {}): NoteProfi
     reliableDate: `202${index % 5}-01-${String((index % 20) + 1).padStart(2, "0")}`,
     createdAt: new Date(2020, 0, index + 1).getTime(),
     modifiedAt: new Date(2024, 0, index + 1).getTime(),
+    contentHash: `content-${index}`,
     semanticHash: `hash-${index}`,
     semanticText: `semantic ${index}`,
     meaningful: true,

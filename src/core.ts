@@ -12,6 +12,7 @@ import type {
 export const RECALL_ANCHOR = "<!-- RECALL:ANCHOR -->";
 export const RECALL_BEGIN = "<!-- RECALL:BEGIN daily -->";
 export const RECALL_END = "<!-- RECALL:END daily -->";
+export const SEMANTIC_INPUT_SCHEMA_VERSION = 2;
 
 const DAY_MS = 86_400_000;
 const IMPORTANCE_TARGET_DAYS: Record<Exclude<Importance, "D">, number> = {
@@ -66,21 +67,44 @@ export function extractMeaningfulBody(content: string, maxChars = 1600): string 
   return clipText(lines.join("\n"), maxChars);
 }
 
-export function buildSemanticText(profile: Omit<NoteProfile, "semanticHash" | "semanticText">): string {
+export function buildSemanticText(
+  profile: Omit<NoteProfile, "contentHash" | "semanticHash" | "semanticText">,
+  excerpt = ""
+): string {
   const fields = [
     `Title: ${profile.title}`,
-    `Path: ${profile.path}`,
-    `Importance: ${profile.importance}`,
     profile.contentRole ? `Content role: ${profile.contentRole}` : "",
     profile.sourceType ? `Source type: ${profile.sourceType}` : "",
     profile.tags.length ? `Tags: ${profile.tags.join(", ")}` : "",
-    `Summary: ${profile.summary}`
+    `Summary: ${profile.summary}`,
+    excerpt ? `Excerpt: ${excerpt}` : ""
   ].filter(Boolean);
   return fields.join("\n");
 }
 
+export function buildSemanticExcerpt(body: string, temporarySummary: boolean): string {
+  const value = body.trim();
+  if (!value) return "";
+  if (temporarySummary) {
+    const remainder = value.slice(Math.min(1000, value.length)).trim();
+    return representativeExcerpt(remainder, 1200);
+  }
+  return representativeExcerpt(value, 1200);
+}
+
 export function semanticHash(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function representativeExcerpt(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const segment = Math.floor(maxChars / 3);
+  const middleStart = Math.max(0, Math.floor((value.length - segment) / 2));
+  return [
+    clipText(value.slice(0, segment), segment),
+    clipText(value.slice(middleStart, middleStart + segment), segment),
+    clipText(value.slice(-segment), segment)
+  ].filter(Boolean).join("\n");
 }
 
 export function isUsableIndexSummary(summary: string | undefined, status: string | undefined): boolean {

@@ -1,4 +1,5 @@
 import type { RequestUrlParam } from "obsidian";
+import { SEMANTIC_INPUT_SCHEMA_VERSION } from "./core";
 import type { EmbeddedVectorResult, SidecarEncodeItem, VectorFingerprint } from "./types";
 
 interface EmbeddingResponse {
@@ -34,7 +35,9 @@ export class DashScopeEmbeddingProvider {
       modelId: options.modelId.trim(),
       dimension: options.dimension,
       endpoint: baseUrl,
-      inputSchemaVersion: 1,
+      inputSchemaVersion: SEMANTIC_INPUT_SCHEMA_VERSION,
+      maxTokens: null,
+      modelRevision: "api-managed",
       textType: "document",
       normalization: "l2-v1"
     };

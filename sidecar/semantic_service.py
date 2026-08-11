@@ -113,6 +113,17 @@ def prepare_model(args: argparse.Namespace) -> int:
         raise RuntimeError(f"OpenVINO INT8 模型导出失败，退出代码 {completed.returncode}")
     if not model_xml.is_file():
         raise RuntimeError(f"导出命令成功，但未找到 {model_xml}")
+    metadata = {
+        "version": 1,
+        "model_id": args.model_id,
+        "source_revision": Path(model_source).name,
+        "weight_format": "int8",
+        "task": "feature-extraction",
+    }
+    (output / "historical-recall-model.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     print(f"model_ready: {output}")
     return 0
 
@@ -295,12 +306,17 @@ class SemanticServer:
 
 def doctor(args: argparse.Namespace) -> int:
     model_path = Path(args.model_path).resolve()
+    metadata_path = model_path / "historical-recall-model.json"
     checks = {
         "python": sys.executable,
         "python_version": sys.version.split()[0],
         "model_xml": str(model_path / "openvino_model.xml"),
         "model_ready": (model_path / "openvino_model.xml").is_file(),
+        "model_metadata": str(metadata_path),
+        "model_metadata_ready": metadata_path.is_file(),
     }
+    if metadata_path.is_file():
+        checks["model_identity"] = json.loads(metadata_path.read_text(encoding="utf-8"))
     for module in ["numpy", "transformers", "optimum.intel", "openvino", "nncf"]:
         try:
             imported = __import__(module)

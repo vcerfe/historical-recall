@@ -16,8 +16,8 @@ import {
 import fs, { type FSWatcher } from "node:fs";
 import path from "node:path";
 import {
+  buildSemanticExcerpt,
   buildSemanticText,
-  clipText,
   dailyWriteDecision,
   dailyRelativePath,
   extractMeaningfulBody,
@@ -30,6 +30,7 @@ import {
   parseReliableDate,
   renderRecallBlock,
   RECALL_ANCHOR,
+  SEMANTIC_INPUT_SCHEMA_VERSION,
   selectRecommendations,
   semanticHash,
   stripFrontmatter,
@@ -39,25 +40,49 @@ import {
 import { CODEX_TASK_TEMPLATES, createCodexTaskPackage } from "./codex-export";
 import { DashScopeEmbeddingProvider } from "./embedding-provider";
 import { SemanticSidecar, runProcess } from "./sidecar";
-import { DailyLedgerStore, EventStore, fingerprintKey, VectorStore } from "./storage";
+import {
+  DailyLedgerStore,
+  deleteVectorIndex,
+  EventStore,
+  fingerprintKey,
+  listVectorIndexes,
+  pruneOrphanVectors,
+  VectorStore
+} from "./storage";
 import type {
   CodexExportResult,
   CodexTaskTemplateId,
   ContentIndexFileState,
   ContentIndexState,
   DailySnapshot,
+  EmbeddingProviderKind,
   FeedbackValue,
   HistoricalRecallSettings,
   NoteProfile,
   RecallEvent,
   Recommendation,
   SidecarEncodeItem,
-  VectorFingerprint
+  VectorFingerprint,
+  VectorIndexSummary
 } from "./types";
 
 const VIEW_TYPE = "historical-recall-view";
 const PLUGIN_RELATIVE_ROOT = ".obsidian/plugins/historical-recall";
 const RUNTIME_RELATIVE_ROOT = `${PLUGIN_RELATIVE_ROOT}/.runtime`;
+
+interface SemanticRun {
+  provider: EmbeddingProviderKind;
+  fingerprintKey: string;
+  store: VectorStore;
+  stopRequested: boolean;
+}
+
+interface ApiConfigurationInput {
+  baseUrl: string;
+  modelId: string;
+  dimension: number;
+  batchSize: number;
+}
 
 const DEFAULT_SETTINGS: HistoricalRecallSettings = {
   contentIndexStatePath: ".obsidian/plugins/content-index-sync/runtime/state.json",
@@ -113,8 +138,8 @@ export default class HistoricalRecallPlugin extends Plugin {
   private refreshTimer: number | null = null;
   private refreshRunning = false;
   private refreshAgain = false;
-  private semanticSyncRunning = false;
-  private semanticStopRequested = false;
+  private semanticRunPromise: Promise<void> | null = null;
+  private activeSemanticRun: SemanticRun | null = null;
   private setupRunning = false;
   private initialized = false;
   private suppressModifyPaths = new Set<string>();
@@ -203,6 +228,87 @@ export default class HistoricalRecallPlugin extends Plugin {
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
     this.updateStatus();
+  }
+
+  async switchEmbeddingProvider(provider: EmbeddingProviderKind): Promise<void> {
+    if (provider === this.settings.embeddingProvider) return;
+    await this.pauseSemanticWork("正在切换语义提供者");
+    this.settings.embeddingProvider = provider;
+    await this.saveSettings();
+    this.ensureVectorStoreActive();
+    this.serviceStatus = "未启动";
+    this.serviceDetail = provider === "dashscope-api" ? "API 配置已启用" : "本地模型需要手动启动";
+    await this.refreshAll(false);
+  }
+
+  async applyApiConfiguration(input: ApiConfigurationInput): Promise<void> {
+    this.validateApiConfiguration(input);
+    const normalized = {
+      baseUrl: input.baseUrl.trim().replace(/\/+$/, ""),
+      modelId: input.modelId.trim(),
+      dimension: input.dimension,
+      batchSize: input.batchSize
+    };
+    const fingerprintChanged = normalized.baseUrl !== this.settings.apiBaseUrl.trim().replace(/\/+$/, "")
+      || normalized.modelId !== this.settings.apiModelId
+      || normalized.dimension !== this.settings.apiEmbeddingDimension;
+    if (fingerprintChanged) await this.pauseSemanticWork("正在应用新的 API 模型配置");
+    this.settings.apiBaseUrl = normalized.baseUrl;
+    this.settings.apiModelId = normalized.modelId;
+    this.settings.apiEmbeddingDimension = normalized.dimension;
+    this.settings.apiBatchSize = normalized.batchSize;
+    await this.saveSettings();
+    if (this.settings.embeddingProvider === "dashscope-api" && fingerprintChanged) {
+      this.ensureVectorStoreActive();
+      this.serviceStatus = "未启动";
+      this.serviceDetail = "API 模型配置已应用，等待同步";
+      await this.refreshAll(false);
+    }
+  }
+
+  getVectorIndexSummaries(): VectorIndexSummary[] {
+    return listVectorIndexes(this.runtimeDirectory, this.activeVectorFingerprint);
+  }
+
+  async pruneVectorIndexStorage(directoryName: string): Promise<number> {
+    await this.pauseSemanticWork("正在清理孤儿向量文件");
+    return pruneOrphanVectors(this.runtimeDirectory, directoryName);
+  }
+
+  async deleteVectorIndexStorage(directoryName: string): Promise<void> {
+    await this.pauseSemanticWork("正在删除非当前语义索引");
+    deleteVectorIndex(this.runtimeDirectory, directoryName, this.activeVectorFingerprint);
+  }
+
+  private validateApiConfiguration(input: ApiConfigurationInput): void {
+    if (!/^https:\/\//i.test(input.baseUrl.trim())) throw new Error("API 基础 URL 必须使用 HTTPS。");
+    if (!input.modelId.trim()) throw new Error("API 模型名称不能为空。");
+    if (!Number.isInteger(input.dimension) || input.dimension <= 0) throw new Error("API 向量维度必须是正整数。");
+    if (!Number.isInteger(input.batchSize) || input.batchSize < 1 || input.batchSize > 20) {
+      throw new Error("API 每批笔记数必须在 1–20 之间。");
+    }
+  }
+
+  private async pauseSemanticWork(detail: string): Promise<void> {
+    const promise = this.semanticRunPromise;
+    const run = this.activeSemanticRun;
+    if (run) {
+      run.stopRequested = true;
+      this.serviceStatus = "正在暂停";
+      this.serviceDetail = detail;
+      this.updateStatus();
+      this.renderViews();
+      if (run.provider === "local-openvino" && this.sidecar.running) await this.sidecar.stop();
+    }
+    if (promise) {
+      try {
+        await promise;
+      } catch (error) {
+        console.error("Historical Recall semantic run stopped with error", error);
+        new Notice(`原语义任务停止时出错：${errorMessage(error)}`, 10_000);
+      }
+    }
+    if (this.sidecar.running) await this.sidecar.stop();
   }
 
   async openPanel(): Promise<void> {
@@ -298,7 +404,7 @@ export default class HistoricalRecallPlugin extends Plugin {
     if (this.settings.embeddingProvider === "dashscope-api") {
       try {
         await this.refreshAll(false);
-        if (!this.semanticSyncRunning) await this.syncPendingProfiles();
+        await this.syncPendingProfiles();
       } catch (error) {
         this.serviceStatus = "错误";
         this.serviceDetail = errorMessage(error);
@@ -343,21 +449,43 @@ export default class HistoricalRecallPlugin extends Plugin {
   }
 
   async stopSemanticService(): Promise<void> {
-    if (this.settings.embeddingProvider === "dashscope-api") {
-      this.semanticStopRequested = true;
+    const run = this.activeSemanticRun;
+    if (run) {
+      run.stopRequested = true;
       this.serviceStatus = "正在暂停";
-      this.serviceDetail = "当前 API 批次完成后暂停，已完成批次不会回滚";
+      this.serviceDetail = run.provider === "dashscope-api"
+        ? "当前 API 批次完成后暂停，已完成批次不会回滚"
+        : "当前本地批次完成后停止侧车，已完成批次不会回滚";
       this.updateStatus();
       this.renderViews();
+      if (run.provider === "local-openvino" && this.sidecar.running) await this.sidecar.stop();
       return;
     }
-    await this.sidecar.stop();
+    if (this.sidecar.running) {
+      await this.sidecar.stop();
+      return;
+    }
+    this.serviceStatus = "未启动";
+    this.serviceDetail = "没有正在运行的语义任务";
+    this.updateStatus();
+    this.renderViews();
   }
 
   async syncPendingProfiles(): Promise<void> {
-    if (this.semanticSyncRunning) return;
+    if (this.semanticRunPromise) return this.semanticRunPromise;
+    const promise = this.runSemanticSync();
+    this.semanticRunPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.semanticRunPromise === promise) this.semanticRunPromise = null;
+    }
+  }
+
+  private async runSemanticSync(): Promise<void> {
     this.ensureVectorStoreActive();
-    const local = this.settings.embeddingProvider === "local-openvino";
+    const providerKind = this.settings.embeddingProvider;
+    const local = providerKind === "local-openvino";
     if (local && !this.sidecar.running) throw new Error("本地语义服务尚未启动。");
     const apiKey = local ? "" : await this.getApiKey();
     const provider = local ? null : new DashScopeEmbeddingProvider({
@@ -369,17 +497,28 @@ export default class HistoricalRecallPlugin extends Plugin {
       apiKey,
       requester: requestUrl
     });
-    const reconciliation = this.vectorStore.reconcile([...this.profiles.values()]);
+    const runStore = this.vectorStore;
+    const runFingerprintKey = runStore.key;
+    if (provider && fingerprintKey(provider.fingerprint) !== runFingerprintKey) {
+      throw new Error("API 提供者指纹与当前向量存储不一致，已拒绝启动同步。");
+    }
+    const run: SemanticRun = {
+      provider: providerKind,
+      fingerprintKey: runFingerprintKey,
+      store: runStore,
+      stopRequested: false
+    };
+    this.activeSemanticRun = run;
+    const reconciliation = run.store.reconcile([...this.profiles.values()]);
     this.pendingProfiles = reconciliation.pending;
     if (!this.pendingProfiles.length) {
       this.serviceStatus = "运行中";
       this.serviceDetail = "语义索引已同步";
       this.updateStatus();
       this.renderViews();
+      this.activeSemanticRun = null;
       return;
     }
-    this.semanticSyncRunning = true;
-    this.semanticStopRequested = false;
     const initial = this.pendingProfiles.length;
     let appliedTotal = 0;
     try {
@@ -397,19 +536,22 @@ export default class HistoricalRecallPlugin extends Plugin {
           text: profile.semanticText
         }));
         const applied = local
-          ? this.vectorStore.applyResults(await this.sidecar.encode(items), this.profiles)
-          : this.vectorStore.applyVectors(await provider!.encode(items), this.profiles);
+          ? run.store.applyResults(await this.sidecar.encode(items), this.profiles, run.fingerprintKey)
+          : run.store.applyVectors(await provider!.encode(items), this.profiles, run.fingerprintKey);
         if (applied !== batch.length) {
           throw new Error(`本批计划写入 ${batch.length} 篇，实际写入 ${applied} 篇。`);
         }
         appliedTotal += applied;
-        this.vectors = this.vectorStore.loadVectors([...this.profiles.values()]);
-        this.pendingProfiles = this.vectorStore.reconcile([...this.profiles.values()]).pending;
+        if (this.activeVectorFingerprint !== run.fingerprintKey) {
+          throw new Error("同步期间活动模型指纹发生变化，已拒绝继续写入。");
+        }
+        this.vectors = run.store.loadVectors([...this.profiles.values()]);
+        this.pendingProfiles = run.store.reconcile([...this.profiles.values()]).pending;
         this.serviceDetail = `已完成 ${appliedTotal}/${initial}，剩余 ${this.pendingProfiles.length} 篇`;
         this.appendSemanticLog(`semantic_batch provider=${this.settings.embeddingProvider} applied=${applied} total=${appliedTotal} pending=${this.pendingProfiles.length}\n`);
         this.updateStatus();
         this.renderViews();
-        if (this.semanticStopRequested) break;
+        if (run.stopRequested) break;
       }
       if (this.pendingProfiles.length) {
         this.settings.lastSemanticStatus = "paused";
@@ -431,7 +573,7 @@ export default class HistoricalRecallPlugin extends Plugin {
       this.serviceDetail = errorMessage(error);
       throw error;
     } finally {
-      this.semanticSyncRunning = false;
+      if (this.activeSemanticRun === run) this.activeSemanticRun = null;
       this.updateStatus();
       this.renderViews();
     }
@@ -478,6 +620,10 @@ export default class HistoricalRecallPlugin extends Plugin {
         ],
         pluginRoot
       );
+      if (this.settings.embeddingProvider === "local-openvino") {
+        this.ensureVectorStoreActive();
+        await this.refreshAll(false);
+      }
       this.serviceStatus = "未启动";
       this.serviceDetail = "语义环境和 INT8 模型已准备";
       new Notice("语义环境和 Qwen3-Embedding-4B INT8 模型已准备。", 7000);
@@ -519,6 +665,8 @@ export default class HistoricalRecallPlugin extends Plugin {
       "现有向量目录会移动到带时间戳的备份目录，所有有效笔记将重新进入待处理队列。模型只会在之后手动启动语义服务时加载。",
       "确认重建",
       async () => {
+        await this.pauseSemanticWork("正在重建当前语义索引");
+        this.ensureVectorStoreActive();
         const backup = this.vectorStore.resetExplicitly();
         await this.refreshAll(false);
         new Notice(backup ? `现有向量已备份到 ${backup}` : "语义索引已重置。", 9000);
@@ -533,6 +681,7 @@ export default class HistoricalRecallPlugin extends Plugin {
       "现有模型目录会移动到带时间戳的备份目录，然后重新检查独立 Conda 环境、依赖并导出 Qwen3-Embedding-4B INT8 模型。",
       "确认修复",
       async () => {
+        await this.pauseSemanticWork("正在修复本地语义模型");
         const modelPath = this.resolveVaultPath(this.settings.modelPath);
         if (fs.existsSync(modelPath)) {
           const backup = `${modelPath}.backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
@@ -718,7 +867,9 @@ export default class HistoricalRecallPlugin extends Plugin {
         modelId: this.settings.apiModelId.trim(),
         dimension: this.settings.apiEmbeddingDimension,
         endpoint: this.settings.apiBaseUrl.trim().replace(/\/+$/, ""),
-        inputSchemaVersion: 1,
+        inputSchemaVersion: SEMANTIC_INPUT_SCHEMA_VERSION,
+        maxTokens: null,
+        modelRevision: "api-managed",
         textType: "document",
         normalization: "l2-v1"
       };
@@ -728,10 +879,32 @@ export default class HistoricalRecallPlugin extends Plugin {
       modelId: this.settings.localModelId.trim(),
       dimension: this.settings.localEmbeddingDimension,
       endpoint: normalizeVaultPath(this.settings.modelPath),
-      inputSchemaVersion: 1,
+      inputSchemaVersion: SEMANTIC_INPUT_SCHEMA_VERSION,
+      maxTokens: this.settings.maxTokens,
+      modelRevision: this.localModelRevision(),
       textType: "document",
       normalization: "l2-v1"
     };
+  }
+
+  private localModelRevision(): string {
+    const modelPath = this.resolveVaultPath(this.settings.modelPath);
+    const metadataPath = path.join(modelPath, "historical-recall-model.json");
+    if (fs.existsSync(metadataPath)) {
+      const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as {
+        model_id?: string;
+        source_revision?: string;
+        weight_format?: string;
+        task?: string;
+      };
+      return [metadata.model_id, metadata.source_revision, metadata.weight_format, metadata.task]
+        .map((value) => String(value ?? "").trim())
+        .join(":");
+    }
+    const xmlPath = path.join(modelPath, "openvino_model.xml");
+    if (!fs.existsSync(xmlPath)) return "model-missing";
+    const stat = fs.statSync(xmlPath);
+    return `legacy-unpinned:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
   }
 
   private ensureVectorStoreActive(): void {
@@ -821,12 +994,10 @@ export default class HistoricalRecallPlugin extends Plugin {
         modifiedAt: file.stat.mtime,
         meaningful: fullMeaningfulBody.length > 0 || !temporarySummary
       };
-      const bodyExcerpt = fullMeaningfulBody.length <= 1200
-        ? fullMeaningfulBody
-        : `${clipText(fullMeaningfulBody.slice(0, 800), 800)}\n${clipText(fullMeaningfulBody.slice(-400), 400)}`;
-      const semanticText = `${buildSemanticText(base)}${bodyExcerpt ? `\nExcerpt: ${bodyExcerpt}` : ""}`;
-      const digestMaterial = [semanticText, semanticHash(fullMeaningfulBody)].join("\n");
-      profiles.push({ ...base, semanticText, semanticHash: semanticHash(digestMaterial) });
+      const bodyExcerpt = buildSemanticExcerpt(fullMeaningfulBody, temporarySummary);
+      const semanticText = buildSemanticText(base, bodyExcerpt);
+      const contentHash = semanticHash([semanticText, semanticHash(fullMeaningfulBody)].join("\n"));
+      profiles.push({ ...base, contentHash, semanticText, semanticHash: semanticHash(semanticText) });
     }
     return profiles;
   }
@@ -911,7 +1082,7 @@ export default class HistoricalRecallPlugin extends Plugin {
     if (!previous.size) return;
     for (const [notePath, profile] of next) {
       const old = previous.get(notePath);
-      if (old && old.semanticHash !== profile.semanticHash && profile.meaningful) {
+      if (old && old.contentHash !== profile.contentHash && profile.meaningful) {
         this.eventStore.append({ type: "edited", path: notePath });
       }
     }
@@ -1189,47 +1360,60 @@ class HistoricalRecallSettingTab extends PluginSettingTab {
         .addOption("local-openvino", "本地 OpenVINO")
         .setValue(this.plugin.settings.embeddingProvider)
         .onChange(async (value) => {
-          this.plugin.settings.embeddingProvider = value as "dashscope-api" | "local-openvino";
-          await this.plugin.saveSettings();
-          await this.plugin.refreshAll(false);
-          this.display();
+          try {
+            await this.plugin.switchEmbeddingProvider(value as EmbeddingProviderKind);
+          } catch (error) {
+            new Notice(`切换语义提供者失败：${errorMessage(error)}`, 10_000);
+          } finally {
+            this.display();
+          }
         }));
 
     if (this.plugin.settings.embeddingProvider === "dashscope-api") {
+      let pendingApiBaseUrl = this.plugin.settings.apiBaseUrl;
+      let pendingApiModelId = this.plugin.settings.apiModelId;
+      let pendingApiDimension = String(this.plugin.settings.apiEmbeddingDimension);
+      let pendingApiBatchSize = String(this.plugin.settings.apiBatchSize);
       new Setting(containerEl)
         .setName("OpenAI 兼容基础 URL")
         .setDesc("填写百炼业务空间的 compatible-mode/v1 URL；模型指纹包含此 URL。")
         .addText((text) => text
           .setPlaceholder("https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1")
           .setValue(this.plugin.settings.apiBaseUrl)
-          .onChange(async (value) => {
-            this.plugin.settings.apiBaseUrl = value.trim();
-            await this.plugin.saveSettings();
-          }));
+          .onChange((value) => { pendingApiBaseUrl = value; }));
       new Setting(containerEl)
         .setName("API 模型")
-        .addText((text) => text.setValue(this.plugin.settings.apiModelId).onChange(async (value) => {
-          this.plugin.settings.apiModelId = value.trim();
-          await this.plugin.saveSettings();
+        .addText((text) => text.setValue(this.plugin.settings.apiModelId).onChange((value) => {
+          pendingApiModelId = value;
         }));
       new Setting(containerEl)
         .setName("向量维度")
         .setDesc("qwen3.7-text-embedding 使用 2560 维；修改后会创建新的独立索引。")
-        .addText((text) => text.setValue(String(this.plugin.settings.apiEmbeddingDimension)).onChange(async (value) => {
-          const dimension = Number(value);
-          if (Number.isInteger(dimension) && dimension > 0) {
-            this.plugin.settings.apiEmbeddingDimension = dimension;
-            await this.plugin.saveSettings();
-          }
+        .addText((text) => text.setValue(String(this.plugin.settings.apiEmbeddingDimension)).onChange((value) => {
+          pendingApiDimension = value;
         }));
       new Setting(containerEl)
         .setName("每批笔记数")
         .setDesc("qwen3.7-text-embedding 单次最多 20 条；每批成功后立即持久化，可中断后续传。")
-        .addText((text) => text.setValue(String(this.plugin.settings.apiBatchSize)).onChange(async (value) => {
-          const size = Number(value);
-          if (Number.isInteger(size) && size >= 1 && size <= 20) {
-            this.plugin.settings.apiBatchSize = size;
-            await this.plugin.saveSettings();
+        .addText((text) => text.setValue(String(this.plugin.settings.apiBatchSize)).onChange((value) => {
+          pendingApiBatchSize = value;
+        }));
+      new Setting(containerEl)
+        .setName("应用 API 配置")
+        .setDesc("一次性校验并应用 URL、模型、维度和批量大小；输入过程不会创建临时向量空间。")
+        .addButton((button) => button.setButtonText("应用配置").setCta().onClick(async () => {
+          try {
+            await this.plugin.applyApiConfiguration({
+              baseUrl: pendingApiBaseUrl,
+              modelId: pendingApiModelId,
+              dimension: Number(pendingApiDimension),
+              batchSize: Number(pendingApiBatchSize)
+            });
+            new Notice("API 模型配置已应用。", 5000);
+          } catch (error) {
+            new Notice(`应用 API 配置失败：${errorMessage(error)}`, 10_000);
+          } finally {
+            this.display();
           }
         }));
       let pendingApiKey = "";
@@ -1316,6 +1500,45 @@ class HistoricalRecallSettingTab extends PluginSettingTab {
       .setName("重建语义索引")
       .setDesc("只重建当前提供者指纹对应的索引；其他模型索引保留，不删除笔记和反馈。")
       .addButton((button) => button.setButtonText("重建").setWarning().onClick(() => this.plugin.confirmRebuildVectors()));
+
+    containerEl.createEl("h3", { text: "语义索引存储" });
+    const indexes = this.plugin.getVectorIndexSummaries();
+    if (!indexes.length) containerEl.createDiv({ text: "尚未创建语义索引。", cls: "historical-recall-muted" });
+    for (const index of indexes) {
+      const label = index.active ? "当前索引" : index.backup ? "重建备份" : "非当前索引";
+      const setting = new Setting(containerEl)
+        .setName(`${label} · ${index.fingerprint.provider} · ${index.fingerprint.modelId}`)
+        .setDesc(
+          `${index.directoryName} · ${index.entries} 条清单 · ${index.vectorFiles} 个文件` +
+          ` · ${index.orphanFiles} 个孤儿 · ${formatBytes(index.bytes)}`
+        );
+      if (index.orphanFiles > 0) setting.addButton((button) => button.setButtonText("清理孤儿").onClick(() => {
+        new ConfirmActionModal(
+          this.app,
+          "清理孤儿向量文件",
+          `将永久删除 ${index.directoryName} 中未被 manifest 引用的 ${index.orphanFiles} 个 .f32 文件。`,
+          "确认清理",
+          async () => {
+            const removed = await this.plugin.pruneVectorIndexStorage(index.directoryName);
+            new Notice(`已清理 ${removed} 个孤儿向量文件。`, 6000);
+            this.display();
+          }
+        ).open();
+      }));
+      if (!index.active) setting.addButton((button) => button.setButtonText("删除索引").setWarning().onClick(() => {
+        new ConfirmActionModal(
+          this.app,
+          "删除非当前语义索引",
+          `将永久删除 ${index.directoryName}。向量可以重新生成，反馈事件和每日账本不会被删除。`,
+          "确认删除",
+          async () => {
+            await this.plugin.deleteVectorIndexStorage(index.directoryName);
+            new Notice(`已删除语义索引 ${index.directoryName}。`, 6000);
+            this.display();
+          }
+        ).open();
+      }));
+    }
 
     containerEl.createEl("h3", { text: "Codex 任务包" });
     new Setting(containerEl)
@@ -1456,6 +1679,13 @@ function managedPythonPath(environmentPath: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
 function quoteForLog(value: string): string {

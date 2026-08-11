@@ -8,6 +8,7 @@ import type {
   SidecarVectorResult,
   VectorEntry,
   VectorFingerprint,
+  VectorIndexSummary,
   VectorManifest
 } from "./types";
 
@@ -24,6 +25,10 @@ export class VectorStore {
     this.manifestPath = path.join(runtimeDirectory, "vector-indexes", namespace, "manifest.json");
     this.vectorDirectory = path.join(runtimeDirectory, "vector-indexes", namespace, "data");
     this.manifest = emptyManifest(fingerprint);
+  }
+
+  get key(): string {
+    return fingerprintKey(this.fingerprint);
   }
 
   load(): void {
@@ -98,7 +103,8 @@ export class VectorStore {
     return vectors;
   }
 
-  applyResults(results: SidecarVectorResult[], profiles: Map<string, NoteProfile>): number {
+  applyResults(results: SidecarVectorResult[], profiles: Map<string, NoteProfile>, expectedFingerprintKey = this.key): number {
+    this.assertFingerprint(expectedFingerprintKey);
     let applied = 0;
     for (const result of results) {
       const profile = profiles.get(result.path);
@@ -121,7 +127,12 @@ export class VectorStore {
     return applied;
   }
 
-  applyVectors(results: Array<{ path: string; semanticHash: string; vector: number[] }>, profiles: Map<string, NoteProfile>): number {
+  applyVectors(
+    results: Array<{ path: string; semanticHash: string; vector: number[] }>,
+    profiles: Map<string, NoteProfile>,
+    expectedFingerprintKey = this.key
+  ): number {
+    this.assertFingerprint(expectedFingerprintKey);
     const sidecarResults: SidecarVectorResult[] = [];
     fs.mkdirSync(this.vectorDirectory, { recursive: true });
     for (const result of results) {
@@ -143,7 +154,7 @@ export class VectorStore {
         dimension: normalized.length
       });
     }
-    return this.applyResults(sidecarResults, profiles);
+    return this.applyResults(sidecarResults, profiles, expectedFingerprintKey);
   }
 
   invalidate(notePath: string): boolean {
@@ -177,6 +188,12 @@ export class VectorStore {
   private isEntryReadable(entry: VectorEntry): boolean {
     const filePath = path.join(this.vectorDirectory, entry.file);
     return fs.existsSync(filePath) && fs.statSync(filePath).size === entry.dimension * 4;
+  }
+
+  private assertFingerprint(expectedFingerprintKey: string): void {
+    if (expectedFingerprintKey !== this.key) {
+      throw new Error(`拒绝跨模型指纹写入：运行指纹 ${expectedFingerprintKey}，存储指纹 ${this.key}。`);
+    }
   }
 
   private save(): void {
@@ -275,10 +292,76 @@ export function fingerprintKey(fingerprint: VectorFingerprint): string {
     dimension: fingerprint.dimension,
     endpoint: fingerprint.endpoint,
     inputSchemaVersion: fingerprint.inputSchemaVersion,
+    maxTokens: fingerprint.maxTokens,
+    modelRevision: fingerprint.modelRevision,
     textType: fingerprint.textType,
     normalization: fingerprint.normalization
   });
   return createHash("sha256").update(stable, "utf8").digest("hex").slice(0, 20);
+}
+
+export function listVectorIndexes(runtimeDirectory: string, activeFingerprintKey: string): VectorIndexSummary[] {
+  const root = path.join(runtimeDirectory, "vector-indexes");
+  if (!fs.existsSync(root)) return [];
+  return fs.readdirSync(root, { withFileTypes: true }).flatMap((directory) => {
+    if (!directory.isDirectory()) return [];
+    const manifestPath = path.join(root, directory.name, "manifest.json");
+    if (!fs.existsSync(manifestPath)) return [];
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as VectorManifest;
+    if (manifest.version !== 2 || !manifest.fingerprint || !manifest.entries) return [];
+    const dataDirectory = path.join(root, directory.name, "data");
+    const vectorFiles = fs.existsSync(dataDirectory)
+      ? fs.readdirSync(dataDirectory, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".f32"))
+      : [];
+    const referenced = new Set(Object.values(manifest.entries).map((entry) => entry.file));
+    const bytes = vectorFiles.reduce((total, entry) => total + fs.statSync(path.join(dataDirectory, entry.name)).size, 0);
+    const key = fingerprintKey(manifest.fingerprint);
+    return [{
+      directoryName: directory.name,
+      fingerprintKey: key,
+      fingerprint: manifest.fingerprint,
+      entries: Object.keys(manifest.entries).length,
+      vectorFiles: vectorFiles.length,
+      orphanFiles: vectorFiles.filter((entry) => !referenced.has(entry.name)).length,
+      bytes,
+      updatedAt: manifest.updatedAt,
+      active: directory.name === activeFingerprintKey,
+      backup: directory.name !== key
+    }];
+  }).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+}
+
+export function pruneOrphanVectors(runtimeDirectory: string, directoryName: string): number {
+  const indexDirectory = resolveVectorIndexDirectory(runtimeDirectory, directoryName);
+  const manifestPath = path.join(indexDirectory, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as VectorManifest;
+  if (manifest.version !== 2 || !manifest.entries) throw new Error("语义向量清单格式无效，无法清理孤儿文件。");
+  const dataDirectory = path.join(indexDirectory, "data");
+  if (!fs.existsSync(dataDirectory)) return 0;
+  const referenced = new Set(Object.values(manifest.entries).map((entry) => entry.file));
+  let removed = 0;
+  for (const entry of fs.readdirSync(dataDirectory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".f32") || referenced.has(entry.name)) continue;
+    fs.rmSync(path.join(dataDirectory, entry.name));
+    removed += 1;
+  }
+  return removed;
+}
+
+export function deleteVectorIndex(runtimeDirectory: string, directoryName: string, activeFingerprintKey: string): void {
+  if (directoryName === activeFingerprintKey) throw new Error("不能删除当前正在使用的语义索引。");
+  const indexDirectory = resolveVectorIndexDirectory(runtimeDirectory, directoryName);
+  fs.rmSync(indexDirectory, { recursive: true });
+}
+
+function resolveVectorIndexDirectory(runtimeDirectory: string, directoryName: string): string {
+  if (!/^[a-f0-9]{20}(?:\.backup-[A-Za-z0-9-]+)?$/.test(directoryName)) {
+    throw new Error("语义索引目录名称无效。");
+  }
+  const root = path.resolve(runtimeDirectory, "vector-indexes");
+  const target = path.resolve(root, directoryName);
+  if (path.dirname(target) !== root || !fs.existsSync(target)) throw new Error("语义索引目录不存在。");
+  return target;
 }
 
 function normalizeVector(values: number[]): Float32Array {

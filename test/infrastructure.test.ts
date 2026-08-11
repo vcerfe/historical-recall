@@ -14,7 +14,9 @@ const fingerprint: VectorFingerprint = {
   modelId: "qwen3.7-text-embedding",
   dimension: 3,
   endpoint: "https://example.invalid/compatible-mode/v1",
-  inputSchemaVersion: 1,
+  inputSchemaVersion: 2,
+  maxTokens: null,
+  modelRevision: "api-managed",
   textType: "document",
   normalization: "l2-v1"
 };
@@ -34,6 +36,7 @@ function profile(): NoteProfile {
     reliableDate: "2024-01-01",
     createdAt: 1,
     modifiedAt: 2,
+    contentHash: "content-hash",
     semanticHash: "semantic-hash",
     semanticText: "旧观点 长期学习",
     meaningful: true
