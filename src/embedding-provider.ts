@@ -75,7 +75,7 @@ export class DashScopeEmbeddingProvider {
   async encode(items: SidecarEncodeItem[]): Promise<EmbeddedVectorResult[]> {
     if (!items.length) return [];
     if (items.length > this.batchSize) throw new Error(`单次 API 请求超过配置的 ${this.batchSize} 条上限。`);
-    const request = this.options.requester({
+    const request = Promise.resolve().then(() => this.options.requester({
       url: `${this.fingerprint.endpoint}/embeddings`,
       method: "POST",
       headers: {
@@ -89,7 +89,7 @@ export class DashScopeEmbeddingProvider {
         encoding_format: "float"
       }),
       throw: false
-    }).catch((error: unknown) => {
+    })).catch((error: unknown) => {
       throw new EmbeddingApiError(
         "network",
         `无法连接向量 API。请检查网络、代理、DNS 和基础 URL。底层错误：${safeDetail(error)}`
@@ -100,7 +100,9 @@ export class DashScopeEmbeddingProvider {
       this.options.timeoutMs,
       new EmbeddingApiError("timeout", "向量 API 请求超时。请检查网络或增大 API 请求超时时间。")
     );
-    const body = response.json as EmbeddingResponse;
+    const body = response.json && typeof response.json === "object"
+      ? response.json as EmbeddingResponse
+      : {};
     if (response.status < 200 || response.status >= 300) {
       throw classifyHttpError(response.status, body);
     }
@@ -119,6 +121,12 @@ export class DashScopeEmbeddingProvider {
           `向量 API 第 ${index + 1} 条结果维度无效。请核对模型和向量维度，当前批次未写入。`
         );
       }
+      if (!vector.every((value) => Number.isFinite(value))) {
+        throw new EmbeddingApiError(
+          "invalid-response",
+          `向量 API 第 ${index + 1} 条结果包含非有限数值。当前批次未写入。`
+        );
+      }
       return { path: item.path, semanticHash: item.semanticHash, vector };
     });
   }
@@ -128,7 +136,7 @@ function classifyHttpError(status: number, body: EmbeddingResponse): EmbeddingAp
   const code = stringValue(body.error?.code ?? body.code);
   const requestId = stringValue(body.request_id ?? body.requestId);
   const detail = safeDetail(body.error?.message ?? body.message ?? "服务未返回错误详情");
-  const signature = `${code ?? ""} ${detail}`;
+  const signature = `${code ?? ""} ${body.error?.type ?? ""} ${detail}`;
   const metadata = [
     `HTTP ${status}`,
     code ? `code=${code}` : "",
@@ -145,10 +153,10 @@ function classifyHttpError(status: number, body: EmbeddingResponse): EmbeddingAp
       requestId
     );
   }
-  if (status === 429) {
+  if (status === 429 || isRateLimited(signature)) {
     return new EmbeddingApiError(
       "rate-limited",
-      `API 请求频率受限。请等待服务商限流窗口结束后重新同步，或降低批量请求频率。${suffix}`,
+      `API 请求频率受限。请等待服务商限流窗口结束后重新同步，或在设置中降低每批笔记数。${suffix}`,
       status,
       code,
       requestId
@@ -172,7 +180,7 @@ function classifyHttpError(status: number, body: EmbeddingResponse): EmbeddingAp
       requestId
     );
   }
-  if (status === 400 || status === 404 || status === 422) {
+  if (status === 400 || status === 404 || status === 413 || status === 422) {
     return new EmbeddingApiError(
       "configuration",
       `向量 API 配置或请求参数无效。请检查基础 URL、模型 ID、向量维度和服务区域。${suffix}`,
@@ -200,7 +208,11 @@ function classifyHttpError(status: number, body: EmbeddingResponse): EmbeddingAp
 }
 
 function isQuotaExhausted(value: string): boolean {
-  return /insufficient[\s_-]*quota|free[\s_.-]*tier[\s_.-]*only|allocation[\s_.-]*quota|arrearage|insufficient[\s_.-]*(balance|credit)|balance[\s_.-]*(insufficient|exhausted)|credit[\s_.-]*(insufficient|exhausted)|额度.{0,8}(耗尽|不足|用完)|余额不足|欠费/i.test(value);
+  return /allocation[\s_.-]*quota[\s_.-]*free[\s_.-]*tier[\s_.-]*only|arrearage|free[\s_.-]*tier.{0,24}(exhausted|depleted)|run[\s_.-]*out[\s_.-]*of[\s_.-]*credits|insufficient[\s_.-]*(balance|credit)|balance[\s_.-]*(insufficient|exhausted)|credit[\s_.-]*(insufficient|exhausted)|billing.{0,24}(quota|credit|limit)|免费额度.{0,8}(耗尽|用完)|余额不足|欠费/i.test(value);
+}
+
+function isRateLimited(value: string): boolean {
+  return /throttling[\s_.-]*(rate|allocation|burst)[\s_.-]*quota|insufficient[\s_.-]*quota|limit[\s_.-]*(requests|burst[\s_.-]*rate)|allocated[\s_.-]*quota[\s_.-]*exceeded/i.test(value);
 }
 
 function safeDetail(value: unknown): string {

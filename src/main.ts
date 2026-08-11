@@ -40,7 +40,7 @@ import {
   upsertRecallBlock
 } from "./core";
 import { CODEX_TASK_TEMPLATES, createCodexTaskPackage } from "./codex-export";
-import { DashScopeEmbeddingProvider } from "./embedding-provider";
+import { DashScopeEmbeddingProvider, EmbeddingApiError } from "./embedding-provider";
 import { SemanticSidecar, runProcess } from "./sidecar";
 import {
   DailyLedgerStore,
@@ -363,7 +363,7 @@ export default class HistoricalRecallPlugin extends Plugin {
     } catch (error) {
       this.serviceDetail = errorMessage(error);
       console.error("Historical Recall refresh failed", error);
-      new Notice(`历史回顾刷新失败：${errorMessage(error)}`, 10_000);
+      this.notifySemanticFailure("历史回顾刷新失败", error);
     } finally {
       this.refreshRunning = false;
       this.refreshGenerateDaily = false;
@@ -427,7 +427,7 @@ export default class HistoricalRecallPlugin extends Plugin {
         this.serviceDetail = errorMessage(error);
         this.updateStatus();
         this.renderViews();
-        new Notice(`API 语义同步失败：${errorMessage(error)}`, 12_000);
+        this.notifySemanticFailure("API 语义同步失败", error);
       }
       return;
     }
@@ -602,6 +602,11 @@ export default class HistoricalRecallPlugin extends Plugin {
       await this.saveSettings();
       this.serviceStatus = "错误";
       this.serviceDetail = errorMessage(error);
+      if (error instanceof EmbeddingApiError) {
+        this.appendSemanticLog(
+          `semantic_error provider=${run.provider} kind=${error.kind} status=${error.status ?? "none"} code=${logToken(error.code)} request_id=${logToken(error.requestId)} pending=${this.pendingProfiles.length}\n`
+        );
+      }
       throw error;
     } finally {
       progressNotice?.hide();
@@ -840,7 +845,7 @@ export default class HistoricalRecallPlugin extends Plugin {
       if (result[0]?.vector.length !== this.settings.apiEmbeddingDimension) throw new Error("测试向量维度不匹配。");
       new Notice(`API 连接通过：${result[0].vector.length} 维。`, 7000);
     } catch (error) {
-      new Notice(`API 连接失败：${errorMessage(error)}`, 12_000);
+      this.notifySemanticFailure("API 连接失败", error, false);
     }
   }
 
@@ -1168,6 +1173,14 @@ export default class HistoricalRecallPlugin extends Plugin {
     const logPath = path.join(this.runtimeDirectory, "semantic-service.log");
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(logPath, text, "utf8");
+  }
+
+  private notifySemanticFailure(title: string, error: unknown, includeQueueState = true): void {
+    const queueState = error instanceof EmbeddingApiError && includeQueueState && this.pendingProfiles.length
+      ? ` 当前仍有 ${this.pendingProfiles.length} 篇待处理；已完成批次已经保存，修复后重新同步会继续。`
+      : "";
+    const duration = error instanceof EmbeddingApiError && error.kind === "quota-exhausted" ? 0 : 15_000;
+    new Notice(`${title}：${errorMessage(error)}${queueState}`, duration);
   }
 
   private updateStatus(): void {
@@ -1719,6 +1732,10 @@ function managedPythonPath(environmentPath: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function logToken(value: string | null): string {
+  return value ? value.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 160) : "none";
 }
 
 function formatBytes(bytes: number): string {

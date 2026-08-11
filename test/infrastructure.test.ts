@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { collectSections, createCodexTaskPackage } from "../src/codex-export";
-import { DashScopeEmbeddingProvider } from "../src/embedding-provider";
+import { DashScopeEmbeddingProvider, EmbeddingApiError } from "../src/embedding-provider";
 import {
   deleteVectorIndex,
   fingerprintKey,
@@ -228,6 +228,104 @@ test("DashScope provider sends one bounded batch and restores API response order
   assert.equal(parsedBody.dimensions, 3);
   assert.deepEqual(results.map((result) => result.vector), [[1, 0, 0], [0, 1, 0]]);
 });
+
+test("DashScope provider classifies quota and other actionable API failures", async () => {
+  const cases: Array<{
+    status: number;
+    body: unknown;
+    kind: EmbeddingApiError["kind"];
+    message: RegExp;
+  }> = [
+    {
+      status: 400,
+      body: { code: "Arrearage", message: "Account balance is insufficient", request_id: "req-quota" },
+      kind: "quota-exhausted",
+      message: /额度或余额已耗尽.*requestId=req-quota/
+    },
+    {
+      status: 429,
+      body: { error: { code: "Throttling.RateQuota", message: "Too many requests" } },
+      kind: "rate-limited",
+      message: /请求频率受限/
+    },
+    {
+      status: 429,
+      body: { error: { code: "Throttling.AllocationQuota", message: "Allocated quota exceeded" } },
+      kind: "rate-limited",
+      message: /请求频率受限/
+    },
+    {
+      status: 403,
+      body: { error: { code: "AllocationQuota.FreeTierOnly", message: "The free tier of the model has been exhausted" } },
+      kind: "quota-exhausted",
+      message: /额度或余额已耗尽/
+    },
+    { status: 401, body: { message: "Invalid API key" }, kind: "authentication", message: /密钥无效或已过期/ },
+    { status: 403, body: { message: "Forbidden" }, kind: "permission", message: /无权访问/ },
+    { status: 404, body: { message: "Model not found" }, kind: "configuration", message: /配置或请求参数无效/ },
+    { status: 503, body: null, kind: "server", message: /服务端发生故障/ }
+  ];
+
+  for (const item of cases) {
+    const provider = createTestApiProvider(async () => ({ status: item.status, json: item.body }));
+    await assert.rejects(
+      provider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+      (error: unknown) => {
+        assert.ok(error instanceof EmbeddingApiError);
+        assert.equal(error.kind, item.kind);
+        assert.match(error.message, item.message);
+        return true;
+      }
+    );
+  }
+});
+
+test("DashScope provider exposes network, timeout and invalid-response failures", async () => {
+  const networkProvider = createTestApiProvider(async () => { throw new Error("getaddrinfo ENOTFOUND"); });
+  await assert.rejects(
+    networkProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "network" && /ENOTFOUND/.test(error.message)
+  );
+
+  const timeoutProvider = createTestApiProvider(
+    () => new Promise(() => undefined),
+    5
+  );
+  await assert.rejects(
+    timeoutProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "timeout"
+  );
+
+  const invalidProvider = createTestApiProvider(async () => ({ status: 200, json: { data: [] } }));
+  await assert.rejects(
+    invalidProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response"
+  );
+
+  const nonFiniteProvider = createTestApiProvider(async () => ({
+    status: 200,
+    json: { data: [{ index: 0, embedding: [1, Number.NaN, 0] }] }
+  }));
+  await assert.rejects(
+    nonFiniteProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response" && /非有限数值/.test(error.message)
+  );
+});
+
+function createTestApiProvider(
+  requester: (request: import("obsidian").RequestUrlParam) => Promise<{ status: number; json: unknown }>,
+  timeoutMs = 1000
+): DashScopeEmbeddingProvider {
+  return new DashScopeEmbeddingProvider({
+    baseUrl: "https://workspace.example/compatible-mode/v1",
+    modelId: "qwen3.7-text-embedding",
+    dimension: 3,
+    batchSize: 20,
+    timeoutMs,
+    apiKey: "test-secret",
+    requester
+  });
+}
 
 test("local sidecar rejects an in-flight batch even when the child exits with code zero", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-sidecar-"));

@@ -211,6 +211,23 @@ API Key 只保存在 Obsidian SecretStorage，不会进入 `data.json`、日志�
 
 同步时只把 pending 画像按批发送给 provider。没有 pending 时，“开始同步”会直接提示索引已是最新，不读取 API Key；本地模式也不会为零任务加载模型。切换到新的 provider 或改变模型 fingerprint 会进入该 fingerprint 自己的索引空间，因此首次使用该空间仍需要为全部有效笔记构建向量。
 
+API 错误会转换为面向用户的明确提示：
+
+| 错误类型 | 提示和处理 |
+| --- | --- |
+| 额度或余额耗尽 | 对 `Arrearage`、`AllocationQuota.FreeTierOnly` 等错误持续显示通知；前往服务商控制台检查免费额度、余额和工作空间配额，恢复后重新同步 |
+| 请求限流 | 对 `Throttling.RateQuota`、`Throttling.AllocationQuota` 等临时 RPM/TPM/TPS 限流，等待窗口结束或降低“每批笔记数”后重新同步 |
+| API Key 无效或过期 | 保存属于当前区域和业务空间的新密钥 |
+| 模型或业务空间无权访问 | 检查模型授权、区域和工作空间 |
+| URL、模型、维度或请求参数错误 | 检查配置并重新执行“测试 API” |
+| 服务端故障 | 保留当前队列，稍后重新同步 |
+| 网络失败或超时 | 检查网络、代理、DNS、基础 URL 和超时设置 |
+| 返回数量或维度异常 | 当前批次拒绝写入，核对模型与维度后重试 |
+
+错误提示会尽可能保留 HTTP 状态码、服务端错误码和 requestId，便于在服务商控制台排查。通知同时显示剩余 pending 数，并说明已完成批次已经保存。日志只记录错误分类、状态码、错误码、requestId 和 pending，不记录 API Key、请求正文或语义画像。插件不会自动重试，也不会自动切换到本地模型。
+
+百炼将 `AllocationQuota.FreeTierOnly` 定义为免费额度耗尽，将 `Throttling.AllocationQuota` 定义为 token 用量限流；完整原因和恢复方式见[阿里云百炼错误码](https://help.aliyun.com/zh/model-studio/error-code)。
+
 插件发送的是未排除笔记的语义画像。只要选择 API 提供者，就应把这些画像视为会发送到外部模型服务的数据。任何不应离开本机的内容必须先通过排除目录隔离。
 
 ## 8. 使用本地 Qwen3-Embedding-4B
@@ -424,6 +441,14 @@ OpenAI 官方文件工作指南建议明确提供源数据、预期产物、结�
 ### API 返回 401 或 403
 
 检查 API Key 是否属于当前区域和业务空间，并重新保存密钥。不要把 Key 写入 `data.json`。
+
+### API 提示额度或余额已耗尽
+
+额度错误通知会持续显示，并包含服务端状态码、错误码或 requestId。前往对应区域和业务空间的模型服务控制台检查免费额度、账户余额和工作空间配额。恢复额度后再次执行同步；manifest 中已经成功的批次不会重复请求，剩余 pending 会继续处理。
+
+### API 返回 429
+
+HTTP 429 以及 `Throttling.RateQuota`、`Throttling.AllocationQuota` 等错误会识别为临时请求或 token 速率限流，不会提示充值。等待服务商限流窗口结束，或在设置中降低“每批笔记数”后重新同步。插件不会在后台无限重试。
 
 ### API 返回 404
 
