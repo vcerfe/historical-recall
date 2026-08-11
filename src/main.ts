@@ -57,7 +57,6 @@ const DEFAULT_SETTINGS: HistoricalRecallSettings = {
   contentIndexStatePath: ".obsidian/plugins/content-index-sync/runtime/state.json",
   dailyFolder: "Diary",
   dailyFormat: "YYYY/MM/YY-MM-DD",
-  dailyTemplatePath: "",
   createDailyIfMissing: false,
   excludedFolders: [],
   recommendationCount: 4,

@@ -110,7 +110,6 @@ export interface HistoricalRecallSettings {
   contentIndexStatePath: string;
   dailyFolder: string;
   dailyFormat: string;
-  dailyTemplatePath: string;
   createDailyIfMissing: boolean;
   excludedFolders: string[];
   recommendationCount: number;

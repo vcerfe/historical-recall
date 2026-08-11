@@ -265,6 +265,29 @@ def doctor(args: argparse.Namespace) -> int:
     return 0 if checks["model_ready"] else 2
 
 
+def smoke_test(args: argparse.Namespace) -> int:
+    model_path = Path(args.model_path).resolve()
+    if not (model_path / "openvino_model.xml").is_file():
+        raise FileNotFoundError(f"OpenVINO 模型尚未准备：{model_path}")
+    runtime = EmbeddingRuntime(
+        model_path=model_path,
+        max_tokens=args.max_tokens,
+        batch_size=1,
+        dimension=args.dimension,
+    )
+    vector = runtime.encode([args.text])[0]
+    result = {
+        "model_path": str(model_path),
+        "dimension": int(vector.shape[0]),
+        "norm": float(runtime.np.linalg.norm(vector)),
+        "finite": bool(runtime.np.all(runtime.np.isfinite(vector))),
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["dimension"] != args.dimension or not result["finite"]:
+        return 3
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Historical Recall local embedding sidecar")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -285,6 +308,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = subparsers.add_parser("doctor")
     check.add_argument("--model-path", required=True)
+
+    smoke = subparsers.add_parser("smoke-test")
+    smoke.add_argument("--model-path", required=True)
+    smoke.add_argument("--text", default="用于验证本地语义模型的历史笔记回顾。")
+    smoke.add_argument("--max-tokens", type=int, default=2048)
+    smoke.add_argument("--dimension", type=int, default=2560)
     return parser
 
 
@@ -294,6 +323,8 @@ def main() -> int:
         return prepare_model(args)
     if args.command == "doctor":
         return doctor(args)
+    if args.command == "smoke-test":
+        return smoke_test(args)
     if args.command == "serve":
         return SemanticServer(args).run()
     raise AssertionError(args.command)
