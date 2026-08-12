@@ -19,7 +19,7 @@ import {
   buildSemanticExcerpt,
   buildProfileHashes,
   buildSemanticText,
-  coalesceDailyGenerationRequest,
+  coalesceDailyRefreshSchedule,
   dailyWriteDecision,
   dailyRelativePath,
   extractMeaningfulBody,
@@ -140,6 +140,7 @@ export default class HistoricalRecallPlugin extends Plugin {
   private contentStateWatcher: FSWatcher | null = null;
   private refreshTimer: number | null = null;
   private scheduledGenerateDaily = false;
+  private dailyGenerationDueAt: number | null = null;
   private refreshRunning = false;
   private refreshAgain = false;
   private refreshGenerateDaily = false;
@@ -1064,14 +1065,17 @@ export default class HistoricalRecallPlugin extends Plugin {
   }
 
   private scheduleRefresh(delay: number, generateDaily: boolean): void {
-    this.scheduledGenerateDaily = coalesceDailyGenerationRequest(this.scheduledGenerateDaily, generateDaily);
+    const schedule = coalesceDailyRefreshSchedule(this.dailyGenerationDueAt, Date.now(), delay, generateDaily);
+    this.dailyGenerationDueAt = schedule.dailyGenerationDueAt;
+    this.scheduledGenerateDaily ||= generateDaily;
     if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
     this.refreshTimer = window.setTimeout(() => {
       this.refreshTimer = null;
+      this.dailyGenerationDueAt = null;
       const shouldGenerateDaily = this.scheduledGenerateDaily;
       this.scheduledGenerateDaily = false;
       void this.refreshAll(shouldGenerateDaily);
-    }, delay);
+    }, Math.max(0, schedule.dueAt - Date.now()));
   }
 
   private handleVaultCreate(file: TAbstractFile): void {

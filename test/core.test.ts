@@ -4,7 +4,7 @@ import {
   buildSemanticExcerpt,
   buildProfileHashes,
   buildSemanticText,
-  coalesceDailyGenerationRequest,
+  coalesceDailyRefreshSchedule,
   dailyRelativePath,
   dailyWriteDecision,
   extractMeaningfulBody,
@@ -133,15 +133,23 @@ test("daily recreation restores the block but manual removal is respected", () =
   assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: false }, true, 100, false), "already-present");
 });
 
-test("recreated daily note keeps its restoration request through later template modifications", () => {
-  const afterDelete = coalesceDailyGenerationRequest(false, true);
-  const afterCreate = coalesceDailyGenerationRequest(afterDelete, true);
-  const afterTemplateModify = coalesceDailyGenerationRequest(afterCreate, false);
-  assert.equal(afterTemplateModify, true);
+test("recreated daily note keeps its restoration deadline through later template modifications", () => {
+  const afterDelete = coalesceDailyRefreshSchedule(null, 0, 1000, true);
+  const afterCreate = coalesceDailyRefreshSchedule(afterDelete.dailyGenerationDueAt, 500, 2500, true);
+  const afterTemplateModify = coalesceDailyRefreshSchedule(afterCreate.dailyGenerationDueAt, 800, 90_000, false);
+  assert.equal(afterCreate.dueAt, 3000);
+  assert.equal(afterTemplateModify.dueAt, 3000);
+  assert.equal(afterTemplateModify.dailyGenerationDueAt, 3000);
   assert.equal(
     dailyWriteDecision({ written: true, fileCtime: null, awaitingRecreation: true }, false, 200, false),
     "write"
   );
+});
+
+test("ordinary refreshes keep their own debounce when no daily recovery is pending", () => {
+  const schedule = coalesceDailyRefreshSchedule(null, 800, 90_000, false);
+  assert.equal(schedule.dueAt, 90_800);
+  assert.equal(schedule.dailyGenerationDueAt, null);
 });
 
 test("daily path follows the configured nested format", () => {

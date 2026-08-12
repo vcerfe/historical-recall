@@ -174,8 +174,25 @@ export function dailyRelativePath(folder: string, format: string, date: Date): s
   return `${normalizeVaultPath(folder)}/${rendered}.md`;
 }
 
-export function coalesceDailyGenerationRequest(pending: boolean, incoming: boolean): boolean {
-  return pending || incoming;
+export interface DailyRefreshSchedule {
+  dueAt: number;
+  dailyGenerationDueAt: number | null;
+}
+
+export function coalesceDailyRefreshSchedule(
+  pendingDailyGenerationDueAt: number | null,
+  now: number,
+  delayMs: number,
+  generateDaily: boolean
+): DailyRefreshSchedule {
+  const incomingDueAt = now + delayMs;
+  if (generateDaily) {
+    return { dueAt: incomingDueAt, dailyGenerationDueAt: incomingDueAt };
+  }
+  if (pendingDailyGenerationDueAt !== null) {
+    return { dueAt: pendingDailyGenerationDueAt, dailyGenerationDueAt: pendingDailyGenerationDueAt };
+  }
+  return { dueAt: incomingDueAt, dailyGenerationDueAt: null };
 }
 
 export function selectRecommendations(input: ScoringInput): Recommendation[] {
