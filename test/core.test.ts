@@ -4,6 +4,7 @@ import {
   buildSemanticExcerpt,
   buildProfileHashes,
   buildSemanticText,
+  coalesceDailyGenerationRequest,
   dailyRelativePath,
   dailyWriteDecision,
   extractMeaningfulBody,
@@ -130,6 +131,17 @@ test("daily recreation restores the block but manual removal is respected", () =
   assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: false }, false, 200, false), "write");
   assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: true }, false, 100, false), "write");
   assert.equal(dailyWriteDecision({ written: true, fileCtime: 100, awaitingRecreation: false }, true, 100, false), "already-present");
+});
+
+test("recreated daily note keeps its restoration request through later template modifications", () => {
+  const afterDelete = coalesceDailyGenerationRequest(false, true);
+  const afterCreate = coalesceDailyGenerationRequest(afterDelete, true);
+  const afterTemplateModify = coalesceDailyGenerationRequest(afterCreate, false);
+  assert.equal(afterTemplateModify, true);
+  assert.equal(
+    dailyWriteDecision({ written: true, fileCtime: null, awaitingRecreation: true }, false, 200, false),
+    "write"
+  );
 });
 
 test("daily path follows the configured nested format", () => {

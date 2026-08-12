@@ -174,6 +174,10 @@ export function dailyRelativePath(folder: string, format: string, date: Date): s
   return `${normalizeVaultPath(folder)}/${rendered}.md`;
 }
 
+export function coalesceDailyGenerationRequest(pending: boolean, incoming: boolean): boolean {
+  return pending || incoming;
+}
+
 export function selectRecommendations(input: ScoringInput): Recommendation[] {
   const now = startOfLocalDay(input.date).getTime();
   const today = localDateKey(input.date);

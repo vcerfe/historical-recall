@@ -19,6 +19,7 @@ import {
   buildSemanticExcerpt,
   buildProfileHashes,
   buildSemanticText,
+  coalesceDailyGenerationRequest,
   dailyWriteDecision,
   dailyRelativePath,
   extractMeaningfulBody,
@@ -138,6 +139,7 @@ export default class HistoricalRecallPlugin extends Plugin {
   private sidecar = new SemanticSidecar();
   private contentStateWatcher: FSWatcher | null = null;
   private refreshTimer: number | null = null;
+  private scheduledGenerateDaily = false;
   private refreshRunning = false;
   private refreshAgain = false;
   private refreshGenerateDaily = false;
@@ -1062,10 +1064,13 @@ export default class HistoricalRecallPlugin extends Plugin {
   }
 
   private scheduleRefresh(delay: number, generateDaily: boolean): void {
+    this.scheduledGenerateDaily = coalesceDailyGenerationRequest(this.scheduledGenerateDaily, generateDaily);
     if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
     this.refreshTimer = window.setTimeout(() => {
       this.refreshTimer = null;
-      void this.refreshAll(generateDaily);
+      const shouldGenerateDaily = this.scheduledGenerateDaily;
+      this.scheduledGenerateDaily = false;
+      void this.refreshAll(shouldGenerateDaily);
     }, delay);
   }
 
@@ -1084,12 +1089,14 @@ export default class HistoricalRecallPlugin extends Plugin {
     if (!(file instanceof TFile) || file.extension !== "md") return;
     const today = localDateKey(new Date());
     const snapshot = this.ledgerStore.value.days[today];
+    let restoreDaily = false;
     if (snapshot && normalizeVaultPath(snapshot.filePath) === normalizeVaultPath(file.path)) {
       snapshot.awaitingRecreation = true;
       snapshot.fileCtime = null;
       this.ledgerStore.save();
+      restoreDaily = true;
     }
-    this.scheduleRefresh(1000, false);
+    this.scheduleRefresh(1000, restoreDaily);
   }
 
   private handleVaultRename(file: TAbstractFile, _oldPath: string): void {
