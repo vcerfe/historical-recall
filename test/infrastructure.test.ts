@@ -6,10 +6,13 @@ import test from "node:test";
 import { collectSections, createCodexTaskPackage } from "../src/codex-export";
 import { DashScopeEmbeddingProvider, EmbeddingApiError } from "../src/embedding-provider";
 import {
+  DailyLedgerStore,
   deleteVectorIndex,
+  EventStore,
   fingerprintKey,
   listVectorIndexes,
   pruneOrphanVectors,
+  vectorFileName,
   VectorStore
 } from "../src/storage";
 import { SemanticSidecar } from "../src/sidecar";
@@ -51,6 +54,10 @@ function profile(): NoteProfile {
 
 function identities(...profiles: NoteProfile[]): Array<Pick<NoteProfile, "path" | "semanticHash">> {
   return profiles.map(({ path, semanticHash }) => ({ path, semanticHash }));
+}
+
+function vectorManifestPath(runtimeDirectory: string): string {
+  return path.join(runtimeDirectory, "vector-indexes", fingerprintKey(fingerprint), "manifest.json");
 }
 
 test("vector fingerprints isolate providers and persist each completed API batch", () => {
@@ -169,6 +176,123 @@ test("vector storage inventory prunes only orphans and deletes only inactive ind
   }
 });
 
+test("vector manifest repair rejects traversal paths without deleting runtime files", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-traversal-"));
+  try {
+    const note = profile();
+    const profiles = new Map([[note.path, note]]);
+    const store = new VectorStore(directory, fingerprint);
+    store.load();
+    store.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }], identities(note), profiles);
+    const sentinel = path.join(directory, "events.jsonl");
+    fs.writeFileSync(sentinel, "sentinel\n", "utf8");
+    const manifestPath = vectorManifestPath(directory);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+      entries: Record<string, { file: string }>;
+    };
+    manifest.entries[note.path]!.file = "../../../events.jsonl";
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+
+    const repaired = new VectorStore(directory, fingerprint);
+    repaired.load();
+    assert.equal(repaired.count, 0);
+    assert.equal(repaired.reconcile([]).removed, 0);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "sentinel\n");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("invalid local vector files are skipped and queued for regeneration", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-invalid-vector-"));
+  try {
+    const note = profile();
+    const profiles = new Map([[note.path, note]]);
+    const store = new VectorStore(directory, fingerprint);
+    store.load();
+    store.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }], identities(note), profiles);
+    fs.writeFileSync(path.join(store.storeDirectory, vectorFileName(note.path)), Buffer.from(Float32Array.from([1, Number.NaN, 0]).buffer));
+
+    const reloaded = new VectorStore(directory, fingerprint);
+    reloaded.load();
+    assert.equal(reloaded.loadVectors([note]).size, 0);
+    assert.deepEqual(reloaded.reconcile([note]).pending.map((item) => item.path), [note.path]);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("local sidecar batches validate identity and vectors before manifest commit", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-local-batch-"));
+  try {
+    const first = profile();
+    const second = { ...profile(), path: "Topics/第二篇.md", semanticHash: "semantic-hash-2" };
+    const profiles = new Map([[first.path, first], [second.path, second]]);
+    const store = new VectorStore(directory, fingerprint);
+    store.load();
+
+    assert.throws(
+      () => store.applyResults([
+        { path: first.path, semanticHash: first.semanticHash, file: vectorFileName(first.path), dimension: 3 },
+        { path: first.path, semanticHash: first.semanticHash, file: vectorFileName(first.path), dimension: 3 }
+      ], identities(first, second), profiles),
+      /重复路径|顺序或语义哈希/
+    );
+
+    fs.writeFileSync(path.join(store.storeDirectory, vectorFileName(first.path)), Buffer.from(Float32Array.from([1, 0, 0]).buffer));
+    fs.writeFileSync(path.join(store.storeDirectory, vectorFileName(second.path)), Buffer.from(Float32Array.from([1, Number.NaN, 0]).buffer));
+    assert.throws(
+      () => store.applyResults([
+        { path: first.path, semanticHash: first.semanticHash, file: vectorFileName(first.path), dimension: 3 },
+        { path: second.path, semanticHash: second.semanticHash, file: vectorFileName(second.path), dimension: 3 }
+      ], identities(first, second), profiles),
+      /未写出有效有限向量/
+    );
+    assert.equal(store.count, 0);
+    assert.equal(store.reconcile([first, second]).pending.length, 2);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("API vector batches do not write any result when later validation fails", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-api-batch-"));
+  try {
+    const first = profile();
+    const second = { ...profile(), path: "Topics/第二篇.md", semanticHash: "semantic-hash-2" };
+    const profiles = new Map([[first.path, first], [second.path, second]]);
+    const store = new VectorStore(directory, fingerprint);
+    store.load();
+    assert.throws(
+      () => store.applyVectors([
+        { path: first.path, semanticHash: first.semanticHash, vector: [1, 0, 0] },
+        { path: second.path, semanticHash: second.semanticHash, vector: [1, Number.NaN, 0] }
+      ], identities(first, second), profiles),
+      /非有限数值/
+    );
+    assert.equal(store.count, 0);
+    assert.deepEqual(fs.readdirSync(store.storeDirectory).filter((file) => file.endsWith(".f32")), []);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("event and daily-ledger stores reject structurally invalid persisted state", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-state-"));
+  try {
+    fs.writeFileSync(
+      path.join(directory, "events.jsonl"),
+      '{"id":"bad","type":"feedback","at":"2026-08-11T00:00:00.000Z","path":"a.md","feedback":42}\n',
+      "utf8"
+    );
+    assert.throws(() => new EventStore(directory).load(), /第 1 行损坏/);
+    fs.writeFileSync(path.join(directory, "daily-ledger.json"), '{"version":1,"days":[]}\n', "utf8");
+    assert.throws(() => new DailyLedgerStore(directory).load(), /账本格式无效/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Codex package contains task, context, manifest and exact section lines", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-codex-"));
   try {
@@ -195,6 +319,27 @@ test("Codex package contains task, context, manifest and exact section lines", (
     assert.match(result.fullContext, /第二节/);
     const manifest = JSON.parse(fs.readFileSync(result.manifestPath, "utf8")) as { notes: Array<{ sections: unknown[] }> };
     assert.equal(manifest.notes[0]!.sections.length, 2);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Codex exports created in the same timestamp receive distinct directories", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-codex-collision-"));
+  try {
+    const options = {
+      vaultRoot: "ExampleVault",
+      exportRoot: directory,
+      templateId: "viewpoint-change" as const,
+      excludedFolders: [] as string[],
+      sources: [{ profile: profile(), content: "# 正文\n证据" }],
+      now: new Date("2026-08-11T12:00:00.000Z")
+    };
+    const first = createCodexTaskPackage({ ...options, objective: "第一个目标" });
+    const second = createCodexTaskPackage({ ...options, objective: "第二个目标" });
+    assert.notEqual(first.directory, second.directory);
+    assert.match(fs.readFileSync(first.taskPath, "utf8"), /第一个目标/);
+    assert.match(fs.readFileSync(second.taskPath, "utf8"), /第二个目标/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -316,6 +461,67 @@ test("DashScope provider exposes network, timeout and invalid-response failures"
     nonFiniteProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
     (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response" && /非有限数值/.test(error.message)
   );
+
+  const zeroVectorProvider = createTestApiProvider(async () => ({
+    status: 200,
+    json: { data: [{ index: 0, embedding: [0, 0, 0] }] }
+  }));
+  await assert.rejects(
+    zeroVectorProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response" && /范数无效/.test(error.message)
+  );
+
+  const invalidStatusProvider = createTestApiProvider(async () => ({ status: Number.NaN, json: { data: [] } }));
+  await assert.rejects(
+    invalidStatusProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response" && /响应状态无效/.test(error.message)
+  );
+
+  const malformedEntryProvider = createTestApiProvider(async () => ({ status: 200, json: { data: [null] } }));
+  await assert.rejects(
+    malformedEntryProvider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response" && /格式无效/.test(error.message)
+  );
+
+  const duplicateIndexProvider = createTestApiProvider(async () => ({
+    status: 200,
+    json: { data: [{ index: 0, embedding: [1, 0, 0] }, { index: 0, embedding: [0, 1, 0] }] }
+  }));
+  await assert.rejects(
+    duplicateIndexProvider.encode([
+      { path: "a.md", semanticHash: "a", text: "A" },
+      { path: "b.md", semanticHash: "b", text: "B" }
+    ]),
+    (error: unknown) => error instanceof EmbeddingApiError && error.kind === "invalid-response" && /重复索引/.test(error.message)
+  );
+});
+
+test("DashScope provider validates configuration and redacts secrets from errors", async () => {
+  assert.throws(
+    () => new DashScopeEmbeddingProvider({
+      baseUrl: "https://workspace.example/compatible-mode/v1",
+      modelId: "model",
+      dimension: 0,
+      batchSize: 1,
+      timeoutMs: 1000,
+      apiKey: "secret",
+      requester: async () => ({ status: 200, json: {} })
+    }),
+    /正整数/
+  );
+  const provider = createTestApiProvider(async () => {
+    throw new Error("test-secret A");
+  });
+  await assert.rejects(
+    provider.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
+    (error: unknown) => {
+      assert.ok(error instanceof EmbeddingApiError);
+      assert.doesNotMatch(error.message, /test-secret/);
+      assert.doesNotMatch(error.message, /底层错误：A(?:$|\s)/);
+      assert.match(error.message, /\[REDACTED\]/);
+      return true;
+    }
+  );
 });
 
 function createTestApiProvider(
@@ -357,6 +563,61 @@ test("local sidecar rejects an in-flight batch even when the child exits with co
       /仍有未完成请求/
     );
     await sidecar.waitForStopped();
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("local sidecar rejects zero exit before ready and incompatible handshakes", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-handshake-"));
+  try {
+    const exitPath = path.join(directory, "exit-before-ready.js");
+    fs.writeFileSync(exitPath, "process.exit(0);\n", "utf8");
+    const exited = new SemanticSidecar();
+    await assert.rejects(exited.start({
+      pythonPath: process.execPath,
+      scriptPath: exitPath,
+      modelPath: directory,
+      vectorDirectory: directory,
+      idleSeconds: 600,
+      maxTokens: 32,
+      batchSize: 2,
+      dimension: 3
+    }), /完成 ready 握手前退出/);
+    await exited.waitForStopped();
+
+    const mismatchPath = path.join(directory, "mismatched-ready.js");
+    fs.writeFileSync(mismatchPath, [
+      "process.stdout.write(JSON.stringify({ event: 'ready', protocol: 2, dimension: 4 }) + '\\n');",
+      "setInterval(() => undefined, 1000);"
+    ].join("\n"), "utf8");
+    const mismatched = new SemanticSidecar();
+    await assert.rejects(mismatched.start({
+      pythonPath: process.execPath,
+      scriptPath: mismatchPath,
+      modelPath: directory,
+      vectorDirectory: directory,
+      idleSeconds: 600,
+      maxTokens: 32,
+      batchSize: 2,
+      dimension: 3
+    }), /握手不兼容/);
+    await mismatched.waitForStopped();
+
+    const invalidJsonValuePath = path.join(directory, "invalid-json-value.js");
+    fs.writeFileSync(invalidJsonValuePath, "process.stdout.write('null\\n'); setInterval(() => undefined, 1000);\n", "utf8");
+    const invalidJsonValue = new SemanticSidecar();
+    await assert.rejects(invalidJsonValue.start({
+      pythonPath: process.execPath,
+      scriptPath: invalidJsonValuePath,
+      modelPath: directory,
+      vectorDirectory: directory,
+      idleSeconds: 600,
+      maxTokens: 32,
+      batchSize: 2,
+      dimension: 3
+    }), /必须是 JSON 对象/);
+    await invalidJsonValue.waitForStopped();
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

@@ -18,6 +18,13 @@ from typing import Any
 PROTOCOL_VERSION = 1
 
 
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return parsed
+
+
 def emit(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -376,16 +383,16 @@ def build_parser() -> argparse.ArgumentParser:
     serve = subparsers.add_parser("serve")
     serve.add_argument("--model-path", required=True)
     serve.add_argument("--vector-dir", required=True)
-    serve.add_argument("--idle-seconds", type=int, default=600)
-    serve.add_argument("--max-tokens", type=int, default=2048)
-    serve.add_argument("--batch-size", type=int, default=2)
-    serve.add_argument("--dimension", type=int, default=2560)
+    serve.add_argument("--idle-seconds", type=positive_int, default=600)
+    serve.add_argument("--max-tokens", type=positive_int, default=2048)
+    serve.add_argument("--batch-size", type=positive_int, default=2)
+    serve.add_argument("--dimension", type=positive_int, default=2560)
 
     prepare = subparsers.add_parser("prepare-model")
     prepare.add_argument("--model-id", default="Qwen/Qwen3-Embedding-4B")
     prepare.add_argument("--output", required=True)
     prepare.add_argument("--cache-dir", required=True)
-    prepare.add_argument("--download-attempts", type=int, default=5)
+    prepare.add_argument("--download-attempts", type=positive_int, default=5)
     prepare.add_argument("--force", action="store_true")
 
     check = subparsers.add_parser("doctor")
@@ -394,8 +401,8 @@ def build_parser() -> argparse.ArgumentParser:
     smoke = subparsers.add_parser("smoke-test")
     smoke.add_argument("--model-path", required=True)
     smoke.add_argument("--text", default="用于验证本地语义模型的历史笔记回顾。")
-    smoke.add_argument("--max-tokens", type=int, default=2048)
-    smoke.add_argument("--dimension", type=int, default=2560)
+    smoke.add_argument("--max-tokens", type=positive_int, default=2048)
+    smoke.add_argument("--dimension", type=positive_int, default=2560)
     return parser
 
 

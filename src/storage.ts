@@ -264,8 +264,14 @@ export class VectorStore {
   }
 
   private commitEntries(entries: VectorEntry[]): void {
-    for (const entry of entries) this.manifest.entries[entry.path] = entry;
-    this.save();
+    const next: VectorManifest = {
+      ...this.manifest,
+      entries: { ...this.manifest.entries },
+      updatedAt: new Date().toISOString()
+    };
+    for (const entry of entries) next.entries[entry.path] = entry;
+    atomicWriteJson(this.manifestPath, next);
+    this.manifest = next;
   }
 
   private assertFingerprint(expectedFingerprintKey: string): void {
@@ -275,8 +281,9 @@ export class VectorStore {
   }
 
   private save(): void {
-    this.manifest.updatedAt = new Date().toISOString();
-    atomicWriteJson(this.manifestPath, this.manifest);
+    const next = { ...this.manifest, updatedAt: new Date().toISOString() };
+    atomicWriteJson(this.manifestPath, next);
+    this.manifest = next;
   }
 }
 
@@ -522,16 +529,29 @@ function isRecallEvent(value: unknown): value is RecallEvent {
   if (!isRecord(value)) return false;
   const validType = value.type === "exposed" || value.type === "opened" || value.type === "engaged"
     || value.type === "edited" || value.type === "feedback";
+  const validLane = value.lane === undefined || value.lane === "time-resonance" || value.lane === "current-relevance"
+    || value.lane === "important-overdue" || value.lane === "exploration";
+  const validFeedback = value.feedback === "inspiring" || value.feedback === "irrelevant" || value.feedback === "outdated"
+    || value.feedback === "restore" || value.feedback === "snooze-3" || value.feedback === "snooze-7"
+    || value.feedback === "snooze-30" || value.feedback === "snooze-custom" || value.feedback === "skip";
+  const validImportance = value.importance === undefined || value.importance === "S" || value.importance === "A"
+    || value.importance === "B" || value.importance === "C" || value.importance === "D";
   return typeof value.id === "string" && value.id.length > 0
     && validType
     && typeof value.at === "string" && Number.isFinite(Date.parse(value.at))
-    && typeof value.path === "string" && value.path.length > 0;
+    && typeof value.path === "string" && value.path.length > 0
+    && (value.dailyDate === undefined || isLocalDateKey(value.dailyDate))
+    && validLane
+    && (value.type === "feedback" ? validFeedback : value.feedback === undefined)
+    && (value.value === undefined || typeof value.value === "string"
+      || (typeof value.value === "number" && Number.isFinite(value.value)))
+    && validImportance;
 }
 
 function isDailyLedger(value: unknown): value is DailyLedger {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.days)) return false;
   return Object.entries(value.days).every(([date, snapshot]) => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isRecord(snapshot)) return false;
+    if (!isLocalDateKey(date) || !isRecord(snapshot)) return false;
     return snapshot.date === date
       && typeof snapshot.generatedAt === "string" && Number.isFinite(Date.parse(snapshot.generatedAt))
       && Array.isArray(snapshot.items) && snapshot.items.every(isRecommendation)
@@ -540,6 +560,17 @@ function isDailyLedger(value: unknown): value is DailyLedger {
       && (snapshot.fileCtime === null || (typeof snapshot.fileCtime === "number" && Number.isFinite(snapshot.fileCtime)))
       && typeof snapshot.awaitingRecreation === "boolean";
   });
+}
+
+function isLocalDateKey(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
 }
 
 function isRecommendation(value: unknown): boolean {

@@ -133,7 +133,8 @@ export class SemanticSidecar extends EventEmitter {
     if (!items.length) return [];
     const response = await this.request({ op: "encode", items }, 3_600_000);
     if (!response.ok) throw new Error(response.error || "语义编码失败。");
-    return response.results ?? [];
+    if (!Array.isArray(response.results)) throw new Error("语义侧车成功响应缺少 results 数组。");
+    return response.results;
   }
 
   async stop(): Promise<void> {
@@ -173,17 +174,18 @@ export class SemanticSidecar extends EventEmitter {
   }
 
   private handleLine(line: string, readyTimer: ReturnType<typeof setTimeout>): void {
-    let message: SidecarResponse;
+    let parsed: unknown;
     try {
-      message = JSON.parse(line) as SidecarResponse;
+      parsed = JSON.parse(line) as unknown;
     } catch {
-      const error = new Error(`无法解析侧车协议输出：${line.slice(0, 500)}`);
-      this.emit("log", `${error.message}\n`);
-      if (!this.ready) this.failReady(error);
-      this.rejectAll(error);
-      this.terminate();
+      this.failProtocol(new Error(`无法解析侧车协议输出：${line.slice(0, 500)}`));
       return;
     }
+    if (!isRecord(parsed)) {
+      this.failProtocol(new Error("语义侧车协议输出必须是 JSON 对象。"));
+      return;
+    }
+    const message = parsed as SidecarResponse;
     if (message.event === "ready") {
       if (message.protocol !== 1 || message.dimension !== this.expectedDimension) {
         const error = new Error(
@@ -191,9 +193,7 @@ export class SemanticSidecar extends EventEmitter {
           `预期协议 1，维度 ${this.expectedDimension}。`
         );
         clearTimeout(readyTimer);
-        this.failReady(error);
-        this.rejectAll(error);
-        this.terminate();
+        this.failProtocol(error);
         return;
       }
       clearTimeout(readyTimer);
@@ -202,11 +202,14 @@ export class SemanticSidecar extends EventEmitter {
       this.emit("ready", message);
       return;
     }
-    if (message.event) {
+    if (typeof message.event === "string") {
       this.emit(message.event, message);
       return;
     }
-    if (!message.id) return;
+    if (typeof message.id !== "string" || typeof message.ok !== "boolean") {
+      this.failProtocol(new Error("语义侧车返回了无法识别的协议消息。"));
+      return;
+    }
     const pending = this.pending.get(message.id);
     if (!pending) return;
     clearTimeout(pending.timer);
@@ -225,14 +228,26 @@ export class SemanticSidecar extends EventEmitter {
     }
     this.pending.clear();
   }
+
+  private failProtocol(error: Error): void {
+    this.emit("log", `${error.message}\n`);
+    if (!this.ready) this.failReady(error);
+    this.rejectAll(error);
+    this.terminate();
+  }
 }
 
 function validateSidecarOptions(options: SidecarOptions): void {
   if (!options.pythonPath.trim() || !options.scriptPath.trim()) throw new Error("语义侧车的 Python 和脚本路径不能为空。");
+  if (!options.modelPath.trim() || !options.vectorDirectory.trim()) throw new Error("语义侧车的模型和向量目录不能为空。");
   if (!Number.isInteger(options.dimension) || options.dimension <= 0) throw new Error("本地向量维度必须是正整数。");
   if (!Number.isInteger(options.batchSize) || options.batchSize <= 0) throw new Error("本地批量大小必须是正整数。");
   if (!Number.isInteger(options.maxTokens) || options.maxTokens <= 0) throw new Error("本地最大 token 数必须是正整数。");
-  if (!Number.isFinite(options.idleSeconds) || options.idleSeconds <= 0) throw new Error("本地空闲卸载时间必须大于 0。");
+  if (!Number.isInteger(options.idleSeconds) || options.idleSeconds <= 0) throw new Error("本地空闲卸载时间必须是正整数。");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 export async function runProcess(

@@ -7,6 +7,7 @@ import {
   coalesceDailyRefreshSchedule,
   dailyRelativePath,
   dailyWriteDecision,
+  extractCompleteMeaningfulBody,
   extractMeaningfulBody,
   formatSemanticSyncProgress,
   hasRecallBlock,
@@ -77,6 +78,14 @@ test("semantic hash tracks model input while content hash tracks complete body e
   assert.notEqual(before.contentHash, after.contentHash);
 });
 
+test("content hash includes meaningful text beyond one million characters", () => {
+  const prefix = "长".repeat(1_000_100);
+  const before = buildProfileHashes("same model input", extractCompleteMeaningfulBody(`${prefix}甲`));
+  const after = buildProfileHashes("same model input", extractCompleteMeaningfulBody(`${prefix}乙`));
+  assert.equal(before.semanticHash, after.semanticHash);
+  assert.notEqual(before.contentHash, after.contentHash);
+});
+
 test("semantic sync progress reports completion ratio and incremental queue composition", () => {
   assert.equal(
     formatSemanticSyncProgress(2, 5, 3, 2),
@@ -114,6 +123,15 @@ test("managed recall block is completely ignored by meaningful-content detection
   const stripped = stripRecallManagedBlock(content);
   assert.equal(stripped.includes("今日回顾"), false);
   assert.equal(extractMeaningfulBody(content), "");
+});
+
+test("an incomplete managed block never hides following user content", () => {
+  const content = `${RECALL_ANCHOR}\n${RECALL_BEGIN}\n## 用户后来写下的结论\n必须保留`;
+  const stripped = stripRecallManagedBlock(content);
+  assert.doesNotMatch(stripped, /RECALL:(?:ANCHOR|BEGIN)/);
+  assert.match(stripped, /用户后来写下的结论/);
+  assert.match(extractMeaningfulBody(content), /必须保留/);
+  assert.equal(hasRecallBlock(`${RECALL_END}\n${RECALL_BEGIN}\n正文`), false);
 });
 
 test("recall block is inserted at the anchor and then replaced in place", () => {
@@ -205,6 +223,86 @@ test("recent exposure excludes a note without blocking the rest of the daily set
   assert.equal(next.some((item) => item.path === initial[0]!.path), false);
 });
 
+test("eligibility and cooldown use local calendar days across daylight-saving changes", () => {
+  const previousTimezone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const candidate = profile(1, { reliableDate: "2026-03-08", importance: "A" });
+    const selected = selectRecommendations({
+      profiles: [candidate],
+      vectors: new Map(),
+      events: [],
+      date: new Date(2026, 2, 22),
+      count: 1,
+      exposureCooldownDays: 14,
+      currentDailyPath: ""
+    });
+    assert.deepEqual(selected.map((item) => item.path), [candidate.path]);
+
+    const afterCooldown = selectRecommendations({
+      profiles: [{ ...candidate, reliableDate: "2020-03-22" }],
+      vectors: new Map(),
+      events: [{
+        id: "dst-exposure",
+        type: "exposed",
+        at: new Date(2026, 2, 8).toISOString(),
+        path: candidate.path,
+        importance: candidate.importance
+      }],
+      date: new Date(2026, 2, 22),
+      count: 1,
+      exposureCooldownDays: 14,
+      currentDailyPath: ""
+    });
+    assert.deepEqual(afterCooldown.map((item) => item.path), [candidate.path]);
+  } finally {
+    if (previousTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimezone;
+  }
+});
+
+test("inspiration boost considers inspiring feedback only within the latest thirty feedback events", () => {
+  const competitor = profile(1, {
+    path: "a/competitor.md",
+    reliableDate: "2020-08-11",
+    importance: "A"
+  });
+  const boosted = profile(2, {
+    path: "z/boosted.md",
+    reliableDate: "2020-08-11",
+    importance: "A"
+  });
+  const inspiringPath = "archive/old-inspiration.md";
+  const events: RecallEvent[] = [{
+    id: "old-inspiring",
+    type: "feedback",
+    at: "2025-01-01T00:00:00.000Z",
+    path: inspiringPath,
+    feedback: "inspiring"
+  }, ...Array.from({ length: 30 }, (_, index) => ({
+    id: `recent-skip-${index}`,
+    type: "feedback" as const,
+    at: new Date(Date.UTC(2026, 6, index + 1)).toISOString(),
+    path: `recent/${index}.md`,
+    feedback: "skip" as const
+  }))];
+  const vectors = new Map<string, Float32Array>([
+    [competitor.path, Float32Array.from([0, 1, 0])],
+    [boosted.path, Float32Array.from([1, 0, 0])],
+    [inspiringPath, Float32Array.from([1, 0, 0])]
+  ]);
+  const selected = selectRecommendations({
+    profiles: [boosted, competitor],
+    vectors,
+    events,
+    date: new Date(2026, 7, 11),
+    count: 1,
+    exposureCooldownDays: 14,
+    currentDailyPath: ""
+  });
+  assert.deepEqual(selected.map((item) => item.path), [competitor.path]);
+});
+
 test("D notes stay within the rolling exploration cap", () => {
   const profiles = Array.from({ length: 16 }, (_, index) => profile(index, { importance: index < 8 ? "D" : "B" }));
   const recommendations = selectRecommendations({
@@ -234,4 +332,18 @@ test("D notes stay within the rolling exploration cap", () => {
     currentDailyPath: ""
   });
   assert.equal(capped.some((item) => item.importance === "D"), false);
+});
+
+test("recommendation selection remains unique and bounded with five thousand candidates", () => {
+  const recommendations = selectRecommendations({
+    profiles: Array.from({ length: 5_000 }, (_, index) => profile(index)),
+    vectors: new Map(),
+    events: [],
+    date: new Date(2026, 7, 11),
+    count: 4,
+    exposureCooldownDays: 14,
+    currentDailyPath: ""
+  });
+  assert.equal(recommendations.length, 4);
+  assert.equal(new Set(recommendations.map((item) => item.path)).size, 4);
 });

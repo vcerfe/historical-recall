@@ -110,6 +110,18 @@ export class DashScopeEmbeddingProvider {
       this.options.timeoutMs,
       new EmbeddingApiError("timeout", "向量 API 请求超时。请检查网络或增大 API 请求超时时间。")
     );
+    let status: number;
+    try {
+      status = response.status;
+    } catch (error) {
+      throw new EmbeddingApiError(
+        "invalid-response",
+        `向量 API 响应状态无效。当前批次未写入。底层错误：${safeDetail(error, sensitiveValues)}`
+      );
+    }
+    if (!Number.isInteger(status) || status < 100 || status > 599) {
+      throw new EmbeddingApiError("invalid-response", "向量 API 响应状态无效。当前批次未写入。");
+    }
     let responseJson: unknown;
     try {
       responseJson = response.json;
@@ -122,8 +134,8 @@ export class DashScopeEmbeddingProvider {
     const body = responseJson && typeof responseJson === "object" && !Array.isArray(responseJson)
       ? responseJson as EmbeddingResponse
       : {};
-    if (response.status < 200 || response.status >= 300) {
-      throw classifyHttpError(response.status, body, sensitiveValues);
+    if (status < 200 || status >= 300) {
+      throw classifyHttpError(status, body, sensitiveValues);
     }
     if (!Array.isArray(body.data) || body.data.length !== items.length) {
       const actualCount = Array.isArray(body.data) ? body.data.length : 0;
@@ -164,6 +176,13 @@ export class DashScopeEmbeddingProvider {
         throw new EmbeddingApiError(
           "invalid-response",
           `向量 API 第 ${index + 1} 条结果包含非有限数值。当前批次未写入。`
+        );
+      }
+      const squaredNorm = vector.reduce((sum, value) => sum + value * value, 0);
+      if (!Number.isFinite(squaredNorm) || squaredNorm <= 0) {
+        throw new EmbeddingApiError(
+          "invalid-response",
+          `向量 API 第 ${index + 1} 条结果范数无效。当前批次未写入。`
         );
       }
       return { path: item.path, semanticHash: item.semanticHash, vector };
