@@ -5,6 +5,7 @@ import type {
   DailyLedger,
   NoteProfile,
   RecallEvent,
+  SidecarEncodeItem,
   SidecarVectorResult,
   VectorEntry,
   VectorFingerprint,
@@ -38,8 +39,8 @@ export class VectorStore {
       this.save();
       return;
     }
-    const parsed = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")) as VectorManifest;
-    if (parsed.version !== 2 || !parsed.entries || typeof parsed.entries !== "object") {
+    const parsed = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")) as unknown;
+    if (!isVectorManifestRoot(parsed)) {
       throw new Error("语义向量清单格式无效。请使用“重建语义索引”显式重建。");
     }
     if (fingerprintKey(parsed.fingerprint) !== fingerprintKey(this.fingerprint)) {
@@ -47,7 +48,14 @@ export class VectorStore {
         "语义向量指纹与当前提供者配置不一致。请切回原配置或显式重建当前索引。"
       );
     }
-    this.manifest = parsed;
+    const entries: Record<string, VectorEntry> = {};
+    let repaired = false;
+    for (const [notePath, entry] of Object.entries(parsed.entries)) {
+      if (isVectorEntry(entry, notePath, this.fingerprint.dimension)) entries[notePath] = entry;
+      else repaired = true;
+    }
+    this.manifest = { ...parsed, entries };
+    if (repaired) this.save();
   }
 
   reconcile(profiles: NoteProfile[]): {
@@ -112,7 +120,8 @@ export class VectorStore {
       const referencedFiles = new Set(Object.values(this.manifest.entries).map((entry) => entry.file));
       for (const entry of detachedEntries) {
         if (referencedFiles.has(entry.file)) continue;
-        const filePath = path.join(this.vectorDirectory, entry.file);
+        const filePath = this.resolveEntryFile(entry);
+        if (!filePath) continue;
         if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
       }
     }
@@ -129,26 +138,32 @@ export class VectorStore {
     const vectors = new Map<string, Float32Array>();
     for (const profile of profiles) {
       const entry = this.manifest.entries[profile.path];
-      if (!entry || entry.semanticHash !== profile.semanticHash || !this.isEntryReadable(entry)) continue;
-      const bytes = fs.readFileSync(path.join(this.vectorDirectory, entry.file));
-      if (bytes.byteLength !== entry.dimension * 4) {
-        throw new Error(`向量文件长度无效：${profile.path}`);
-      }
-      const copied = new Uint8Array(bytes.byteLength);
-      copied.set(bytes);
-      vectors.set(profile.path, new Float32Array(copied.buffer));
+      if (!entry || entry.semanticHash !== profile.semanticHash) continue;
+      const vector = this.readEntryVector(entry);
+      if (vector) vectors.set(profile.path, vector);
     }
     return vectors;
   }
 
-  applyResults(results: SidecarVectorResult[], profiles: Map<string, NoteProfile>, expectedFingerprintKey = this.key): number {
+  applyResults(
+    results: SidecarVectorResult[],
+    expected: Array<Pick<SidecarEncodeItem, "path" | "semanticHash">>,
+    profiles: Map<string, NoteProfile>,
+    expectedFingerprintKey = this.key
+  ): number {
     this.assertFingerprint(expectedFingerprintKey);
-    let applied = 0;
+    validateBatchIdentity(results, expected, "侧车");
+    const entries: VectorEntry[] = [];
     for (const result of results) {
       const profile = profiles.get(result.path);
-      if (!profile || profile.semanticHash !== result.semanticHash) continue;
+      if (!profile || profile.semanticHash !== result.semanticHash) {
+        throw new Error(`侧车结果对应的笔记画像已变化：${result.path}`);
+      }
       if (result.dimension !== this.fingerprint.dimension) {
         throw new Error(`侧车返回 ${result.dimension} 维向量，预期为 ${this.fingerprint.dimension} 维。`);
+      }
+      if (result.file !== vectorFileName(result.path)) {
+        throw new Error(`侧车返回了无效的向量文件名：${result.path}`);
       }
       const entry: VectorEntry = {
         path: result.path,
@@ -157,42 +172,52 @@ export class VectorStore {
         dimension: result.dimension,
         updatedAt: new Date().toISOString()
       };
-      if (!this.isEntryReadable(entry)) throw new Error(`侧车未写出完整向量：${result.path}`);
-      this.manifest.entries[result.path] = entry;
-      applied += 1;
+      if (!this.readEntryVector(entry)) throw new Error(`侧车未写出有效有限向量：${result.path}`);
+      entries.push(entry);
     }
-    this.save();
-    return applied;
+    this.commitEntries(entries);
+    return entries.length;
   }
 
   applyVectors(
     results: Array<{ path: string; semanticHash: string; vector: number[] }>,
+    expected: Array<Pick<SidecarEncodeItem, "path" | "semanticHash">>,
     profiles: Map<string, NoteProfile>,
     expectedFingerprintKey = this.key
   ): number {
     this.assertFingerprint(expectedFingerprintKey);
-    const sidecarResults: SidecarVectorResult[] = [];
+    validateBatchIdentity(results, expected, "API");
+    const prepared: Array<{ entry: VectorEntry; vector: Float32Array }> = [];
     fs.mkdirSync(this.vectorDirectory, { recursive: true });
     for (const result of results) {
       const profile = profiles.get(result.path);
-      if (!profile || profile.semanticHash !== result.semanticHash) continue;
+      if (!profile || profile.semanticHash !== result.semanticHash) {
+        throw new Error(`API 结果对应的笔记画像已变化：${result.path}`);
+      }
       if (result.vector.length !== this.fingerprint.dimension) {
         throw new Error(`API 返回 ${result.vector.length} 维向量，预期为 ${this.fingerprint.dimension} 维。`);
       }
       const normalized = normalizeVector(result.vector);
       const file = vectorFileName(result.path);
-      const target = path.join(this.vectorDirectory, file);
-      const temporary = `${target}.${process.pid}.tmp`;
-      fs.writeFileSync(temporary, Buffer.from(normalized.buffer, normalized.byteOffset, normalized.byteLength));
-      fs.renameSync(temporary, target);
-      sidecarResults.push({
-        path: result.path,
-        semanticHash: result.semanticHash,
-        file,
-        dimension: normalized.length
+      prepared.push({
+        entry: {
+          path: result.path,
+          semanticHash: result.semanticHash,
+          file,
+          dimension: normalized.length,
+          updatedAt: new Date().toISOString()
+        },
+        vector: normalized
       });
     }
-    return this.applyResults(sidecarResults, profiles, expectedFingerprintKey);
+    for (const { entry, vector } of prepared) {
+      const target = path.join(this.vectorDirectory, entry.file);
+      const temporary = `${target}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength));
+      fs.renameSync(temporary, target);
+    }
+    this.commitEntries(prepared.map(({ entry }) => entry));
+    return prepared.length;
   }
 
   resetExplicitly(): string | null {
@@ -217,8 +242,30 @@ export class VectorStore {
   }
 
   private isEntryReadable(entry: VectorEntry): boolean {
-    const filePath = path.join(this.vectorDirectory, entry.file);
-    return fs.existsSync(filePath) && fs.statSync(filePath).size === entry.dimension * 4;
+    return this.readEntryVector(entry) !== null;
+  }
+
+  private resolveEntryFile(entry: VectorEntry): string | null {
+    if (!isVectorEntry(entry, entry.path, this.fingerprint.dimension)) return null;
+    const root = path.resolve(this.vectorDirectory);
+    const target = path.resolve(root, entry.file);
+    return path.dirname(target) === root ? target : null;
+  }
+
+  private readEntryVector(entry: VectorEntry): Float32Array | null {
+    const filePath = this.resolveEntryFile(entry);
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const bytes = fs.readFileSync(filePath);
+    if (bytes.byteLength !== this.fingerprint.dimension * 4) return null;
+    const copied = new Uint8Array(bytes.byteLength);
+    copied.set(bytes);
+    const vector = new Float32Array(copied.buffer);
+    return hasValidVectorValues(vector) ? vector : null;
+  }
+
+  private commitEntries(entries: VectorEntry[]): void {
+    for (const entry of entries) this.manifest.entries[entry.path] = entry;
+    this.save();
   }
 
   private assertFingerprint(expectedFingerprintKey: string): void {
@@ -252,7 +299,9 @@ export class EventStore {
     this.events = lines.flatMap((line, index) => {
       if (!line.trim()) return [];
       try {
-        return [JSON.parse(line) as RecallEvent];
+        const parsed = JSON.parse(line) as unknown;
+        if (!isRecallEvent(parsed)) throw new Error("事件字段格式无效");
+        return [parsed];
       } catch (error) {
         throw new Error(`回顾事件日志第 ${index + 1} 行损坏：${String(error)}`);
       }
@@ -290,8 +339,8 @@ export class DailyLedgerStore {
       this.save();
       return this.ledger;
     }
-    const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as DailyLedger;
-    if (parsed.version !== 1 || !parsed.days) throw new Error("每日回顾账本格式无效。");
+    const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as unknown;
+    if (!isDailyLedger(parsed)) throw new Error("每日回顾账本格式无效。");
     this.ledger = parsed;
     return this.ledger;
   }
@@ -404,6 +453,109 @@ function normalizeVector(values: number[]): Float32Array {
   const norm = Math.sqrt(squared);
   if (!Number.isFinite(norm) || norm === 0) throw new Error("向量范数无效。");
   return Float32Array.from(values, (value) => value / norm);
+}
+
+function hasValidVectorValues(values: Float32Array): boolean {
+  let squared = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) return false;
+    squared += value * value;
+  }
+  return Number.isFinite(squared) && squared > 0;
+}
+
+function validateBatchIdentity(
+  results: Array<{ path: string; semanticHash: string }>,
+  expected: Array<{ path: string; semanticHash: string }>,
+  source: string
+): void {
+  if (results.length !== expected.length) {
+    throw new Error(`${source}返回 ${results.length} 条结果，预期 ${expected.length} 条。`);
+  }
+  const expectedPaths = new Set<string>();
+  const resultPaths = new Set<string>();
+  for (let index = 0; index < expected.length; index += 1) {
+    const wanted = expected[index]!;
+    const actual = results[index]!;
+    if (expectedPaths.has(wanted.path)) throw new Error(`批次输入包含重复路径：${wanted.path}`);
+    if (resultPaths.has(actual.path)) throw new Error(`${source}返回了重复路径：${actual.path}`);
+    expectedPaths.add(wanted.path);
+    resultPaths.add(actual.path);
+    if (actual.path !== wanted.path || actual.semanticHash !== wanted.semanticHash) {
+      throw new Error(`${source}第 ${index + 1} 条结果与输入顺序或语义哈希不一致。`);
+    }
+  }
+}
+
+function isVectorManifestRoot(value: unknown): value is VectorManifest {
+  if (!isRecord(value) || value.version !== 2 || !isVectorFingerprint(value.fingerprint)) return false;
+  return isRecord(value.entries) && typeof value.updatedAt === "string";
+}
+
+function isVectorFingerprint(value: unknown): value is VectorFingerprint {
+  if (!isRecord(value)) return false;
+  return (value.provider === "dashscope-api" || value.provider === "local-openvino")
+    && typeof value.modelId === "string"
+    && Number.isInteger(value.dimension) && Number(value.dimension) > 0
+    && typeof value.endpoint === "string"
+    && Number.isInteger(value.inputSchemaVersion) && Number(value.inputSchemaVersion) > 0
+    && (value.maxTokens === null || (Number.isInteger(value.maxTokens) && Number(value.maxTokens) > 0))
+    && typeof value.modelRevision === "string"
+    && value.textType === "document"
+    && value.normalization === "l2-v1";
+}
+
+function isVectorEntry(value: unknown, notePath: string, dimension: number): value is VectorEntry {
+  if (!isRecord(value)) return false;
+  return value.path === notePath
+    && typeof value.semanticHash === "string" && value.semanticHash.length > 0
+    && value.file === vectorFileName(notePath)
+    && value.dimension === dimension
+    && typeof value.updatedAt === "string";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isRecallEvent(value: unknown): value is RecallEvent {
+  if (!isRecord(value)) return false;
+  const validType = value.type === "exposed" || value.type === "opened" || value.type === "engaged"
+    || value.type === "edited" || value.type === "feedback";
+  return typeof value.id === "string" && value.id.length > 0
+    && validType
+    && typeof value.at === "string" && Number.isFinite(Date.parse(value.at))
+    && typeof value.path === "string" && value.path.length > 0;
+}
+
+function isDailyLedger(value: unknown): value is DailyLedger {
+  if (!isRecord(value) || value.version !== 1 || !isRecord(value.days)) return false;
+  return Object.entries(value.days).every(([date, snapshot]) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isRecord(snapshot)) return false;
+    return snapshot.date === date
+      && typeof snapshot.generatedAt === "string" && Number.isFinite(Date.parse(snapshot.generatedAt))
+      && Array.isArray(snapshot.items) && snapshot.items.every(isRecommendation)
+      && typeof snapshot.written === "boolean"
+      && typeof snapshot.filePath === "string"
+      && (snapshot.fileCtime === null || (typeof snapshot.fileCtime === "number" && Number.isFinite(snapshot.fileCtime)))
+      && typeof snapshot.awaitingRecreation === "boolean";
+  });
+}
+
+function isRecommendation(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const validLane = value.lane === "time-resonance" || value.lane === "current-relevance"
+    || value.lane === "important-overdue" || value.lane === "exploration";
+  const validImportance = value.importance === "S" || value.importance === "A" || value.importance === "B"
+    || value.importance === "C" || value.importance === "D";
+  return typeof value.path === "string" && value.path.length > 0
+    && typeof value.title === "string"
+    && typeof value.summary === "string"
+    && typeof value.temporarySummary === "boolean"
+    && validLane
+    && typeof value.reason === "string"
+    && validImportance
+    && typeof value.score === "number" && Number.isFinite(value.score);
 }
 
 function emptyManifest(fingerprint: VectorFingerprint): VectorManifest {

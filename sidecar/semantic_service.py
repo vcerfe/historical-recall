@@ -174,9 +174,11 @@ class EmbeddingRuntime:
                     f"模型输出维度 {pooled.shape[1]} 小于配置维度 {self.dimension}"
                 )
             pooled = pooled[:, : self.dimension].astype(self.np.float32, copy=False)
+            if not bool(self.np.all(self.np.isfinite(pooled))):
+                raise RuntimeError("模型生成了非有限向量。")
             norms = self.np.linalg.norm(pooled, axis=1, keepdims=True)
-            if bool(self.np.any(norms == 0)):
-                raise RuntimeError("模型生成了零向量。")
+            if not bool(self.np.all(self.np.isfinite(norms))) or bool(self.np.any(norms <= 0)):
+                raise RuntimeError("模型生成了范数无效的向量。")
             pooled = pooled / norms
             vectors.extend(pooled)
         return vectors
@@ -270,6 +272,8 @@ class SemanticServer:
             raw_items = request.get("items")
             if not isinstance(raw_items, list) or not raw_items:
                 raise ValueError("encode.items 必须是非空数组。")
+            if len(raw_items) > self.batch_size:
+                raise ValueError(f"encode.items 超过本地批量上限 {self.batch_size}。")
             items: list[dict[str, str]] = []
             for raw in raw_items:
                 if not isinstance(raw, dict):
@@ -282,9 +286,24 @@ class SemanticServer:
                 items.append({"path": note_path, "semanticHash": semantic_hash, "text": text})
             if self.runtime is None:
                 raise RuntimeError("模型尚未加载。")
-            vectors = self.runtime.encode([item["text"] for item in items])
+            vectors = list(self.runtime.encode([item["text"] for item in items]))
+            if len(vectors) != len(items):
+                raise RuntimeError(f"模型返回 {len(vectors)} 条向量，预期 {len(items)} 条。")
+            prepared_vectors: list[Any] = []
+            for index, vector in enumerate(vectors):
+                value = self.runtime.np.asarray(vector, dtype=self.runtime.np.float32)
+                if value.ndim != 1 or value.shape[0] != self.dimension:
+                    raise RuntimeError(
+                        f"模型第 {index + 1} 条向量维度无效：{value.shape}，预期 ({self.dimension},)"
+                    )
+                if not bool(self.runtime.np.all(self.runtime.np.isfinite(value))):
+                    raise RuntimeError(f"模型第 {index + 1} 条向量包含非有限数值。")
+                norm = float(self.runtime.np.linalg.norm(value))
+                if not self.runtime.np.isfinite(norm) or norm <= 0:
+                    raise RuntimeError(f"模型第 {index + 1} 条向量范数无效。")
+                prepared_vectors.append(value / norm)
             results: list[dict[str, Any]] = []
-            for item, vector in zip(items, vectors, strict=True):
+            for item, vector in zip(items, prepared_vectors, strict=True):
                 file_name = vector_file_name(item["path"])
                 target = self.vector_dir / file_name
                 temporary = target.with_suffix(f".f32.{os.getpid()}.tmp")

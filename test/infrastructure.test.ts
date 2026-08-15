@@ -49,6 +49,10 @@ function profile(): NoteProfile {
   };
 }
 
+function identities(...profiles: NoteProfile[]): Array<Pick<NoteProfile, "path" | "semanticHash">> {
+  return profiles.map(({ path, semanticHash }) => ({ path, semanticHash }));
+}
+
 test("vector fingerprints isolate providers and persist each completed API batch", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "historical-recall-vector-"));
   try {
@@ -57,7 +61,7 @@ test("vector fingerprints isolate providers and persist each completed API batch
     const note = profile();
     const profiles = new Map([[note.path, note]]);
     assert.equal(store.reconcile([note]).pending.length, 1);
-    assert.equal(store.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [3, 4, 0] }], profiles), 1);
+    assert.equal(store.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [3, 4, 0] }], identities(note), profiles), 1);
     assert.equal(store.reconcile([note]).pending.length, 0);
     const vector = store.loadVectors([note]).get(note.path)!;
     assert.ok(Math.abs(vector[0]! - 0.6) < 1e-6);
@@ -73,6 +77,7 @@ test("vector fingerprints isolate providers and persist each completed API batch
     assert.throws(
       () => otherStore.applyVectors(
         [{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }],
+        identities(note),
         profiles,
         fingerprintKey(fingerprint)
       ),
@@ -90,7 +95,7 @@ test("vector reconciliation queues only new or semantically changed notes and re
     store.load();
     const original = profile();
     const profiles = new Map([[original.path, original]]);
-    store.applyVectors([{ path: original.path, semanticHash: original.semanticHash, vector: [1, 0, 0] }], profiles);
+    store.applyVectors([{ path: original.path, semanticHash: original.semanticHash, vector: [1, 0, 0] }], identities(original), profiles);
 
     const unchangedBodyEdit = { ...original, contentHash: "complete-body-changed", modifiedAt: 3 };
     assert.deepEqual(store.reconcile([unchangedBodyEdit]).pending, []);
@@ -119,6 +124,7 @@ test("vector reconciliation queues only new or semantically changed notes and re
     renameStore.load();
     renameStore.applyVectors(
       [{ path: original.path, semanticHash: original.semanticHash, vector: [0, 1, 0] }],
+      identities(original),
       profiles
     );
     const renameResult = renameStore.reconcile([renamed]);
@@ -141,7 +147,7 @@ test("vector storage inventory prunes only orphans and deletes only inactive ind
     const profiles = new Map([[note.path, note]]);
     const activeStore = new VectorStore(directory, fingerprint);
     activeStore.load();
-    activeStore.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }], profiles);
+    activeStore.applyVectors([{ path: note.path, semanticHash: note.semanticHash, vector: [1, 0, 0] }], identities(note), profiles);
     fs.writeFileSync(path.join(activeStore.storeDirectory, "orphan.f32"), Buffer.alloc(12));
 
     const inactiveFingerprint = { ...fingerprint, modelId: "inactive-model" };
@@ -332,7 +338,7 @@ test("local sidecar rejects an in-flight batch even when the child exits with co
   try {
     const scriptPath = path.join(directory, "exit-after-request.js");
     fs.writeFileSync(scriptPath, [
-      "process.stdout.write(JSON.stringify({ event: 'ready' }) + '\\n');",
+      "process.stdout.write(JSON.stringify({ event: 'ready', protocol: 1, dimension: 3 }) + '\\n');",
       "process.stdin.once('data', () => process.exit(0));"
     ].join("\n"), "utf8");
     const sidecar = new SemanticSidecar();
@@ -350,6 +356,7 @@ test("local sidecar rejects an in-flight batch even when the child exits with co
       sidecar.encode([{ path: "a.md", semanticHash: "a", text: "A" }]),
       /仍有未完成请求/
     );
+    await sidecar.waitForStopped();
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

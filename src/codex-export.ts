@@ -51,8 +51,7 @@ export function createCodexTaskPackage(options: CreateCodexExportOptions): Codex
   if (!options.sources.length) throw new Error("任务包至少需要一篇笔记。");
   const template = CODEX_TASK_TEMPLATES[options.templateId];
   const now = options.now ?? new Date();
-  const directory = uniqueExportDirectory(options.exportRoot, now, options.templateId);
-  fs.mkdirSync(directory, { recursive: true });
+  const directory = createUniqueExportDirectory(options.exportRoot, now, options.templateId);
 
   const manifest: CodexTaskManifest = {
     version: 1,
@@ -176,8 +175,18 @@ ${headings}
 ${blocks.join("\n---\n\n")}`;
 }
 
-function uniqueExportDirectory(root: string, now: Date, templateId: string): string {
+function createUniqueExportDirectory(root: string, now: Date, templateId: string): string {
   const stamp = now.toISOString().replace(/[:.]/g, "-");
   const digest = createHash("sha256").update(`${stamp}:${templateId}`).digest("hex").slice(0, 6);
-  return path.join(root, `${stamp}-${templateId}-${digest}`);
+  const baseName = `${stamp}-${templateId}-${digest}`;
+  fs.mkdirSync(root, { recursive: true });
+  for (let suffix = 1; ; suffix += 1) {
+    const directory = path.join(root, suffix === 1 ? baseName : `${baseName}-${suffix}`);
+    try {
+      fs.mkdirSync(directory);
+      return directory;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
 }

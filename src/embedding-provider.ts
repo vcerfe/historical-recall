@@ -3,7 +3,7 @@ import { SEMANTIC_INPUT_SCHEMA_VERSION } from "./core";
 import type { EmbeddedVectorResult, SidecarEncodeItem, VectorFingerprint } from "./types";
 
 interface EmbeddingResponse {
-  data?: Array<{ embedding?: number[]; index?: number }>;
+  data?: unknown;
   error?: { message?: string; code?: string | number; type?: string };
   code?: string | number;
   message?: string;
@@ -55,9 +55,12 @@ export class DashScopeEmbeddingProvider {
     const baseUrl = options.baseUrl.trim().replace(/\/+$/, "");
     if (!/^https:\/\//i.test(baseUrl)) throw new Error("API 基础 URL 必须使用 HTTPS。");
     if (!options.apiKey.trim()) throw new Error("尚未保存 API 密钥。");
+    if (!options.modelId.trim()) throw new Error("API 模型名称不能为空。");
+    if (!Number.isInteger(options.dimension) || options.dimension <= 0) throw new Error("API 向量维度必须是正整数。");
     if (!Number.isInteger(options.batchSize) || options.batchSize < 1 || options.batchSize > 20) {
       throw new Error("qwen3.7-text-embedding 的 API 批量大小必须在 1–20 之间。");
     }
+    if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) throw new Error("API 超时时间必须大于 0。");
     this.batchSize = options.batchSize;
     this.fingerprint = {
       provider: "dashscope-api",
@@ -75,6 +78,7 @@ export class DashScopeEmbeddingProvider {
   async encode(items: SidecarEncodeItem[]): Promise<EmbeddedVectorResult[]> {
     if (!items.length) return [];
     if (items.length > this.batchSize) throw new Error(`单次 API 请求超过配置的 ${this.batchSize} 条上限。`);
+    const sensitiveValues = [this.options.apiKey, ...items.map((item) => item.text)];
     const request = Promise.resolve().then(() => this.options.requester({
       url: `${this.fingerprint.endpoint}/embeddings`,
       method: "POST",
@@ -90,9 +94,15 @@ export class DashScopeEmbeddingProvider {
       }),
       throw: false
     })).catch((error: unknown) => {
+      if (error instanceof SyntaxError) {
+        throw new EmbeddingApiError(
+          "invalid-response",
+          `向量 API 返回了无法解析的 JSON。当前批次未写入。底层错误：${safeDetail(error, sensitiveValues)}`
+        );
+      }
       throw new EmbeddingApiError(
         "network",
-        `无法连接向量 API。请检查网络、代理、DNS 和基础 URL。底层错误：${safeDetail(error)}`
+        `无法连接向量 API。请检查网络、代理、DNS 和基础 URL。底层错误：${safeDetail(error, sensitiveValues)}`
       );
     });
     const response = await withTimeout(
@@ -100,19 +110,48 @@ export class DashScopeEmbeddingProvider {
       this.options.timeoutMs,
       new EmbeddingApiError("timeout", "向量 API 请求超时。请检查网络或增大 API 请求超时时间。")
     );
-    const body = response.json && typeof response.json === "object"
-      ? response.json as EmbeddingResponse
-      : {};
-    if (response.status < 200 || response.status >= 300) {
-      throw classifyHttpError(response.status, body);
-    }
-    if (!Array.isArray(body.data) || body.data.length !== items.length) {
+    let responseJson: unknown;
+    try {
+      responseJson = response.json;
+    } catch (error) {
       throw new EmbeddingApiError(
         "invalid-response",
-        `向量 API 返回 ${body.data?.length ?? 0} 条结果，预期 ${items.length} 条。服务响应不完整，当前批次未写入。`
+        `向量 API 返回了无法解析的 JSON。当前批次未写入。底层错误：${safeDetail(error, sensitiveValues)}`
       );
     }
-    const byIndex = new Map(body.data.map((entry, index) => [entry.index ?? index, entry.embedding]));
+    const body = responseJson && typeof responseJson === "object" && !Array.isArray(responseJson)
+      ? responseJson as EmbeddingResponse
+      : {};
+    if (response.status < 200 || response.status >= 300) {
+      throw classifyHttpError(response.status, body, sensitiveValues);
+    }
+    if (!Array.isArray(body.data) || body.data.length !== items.length) {
+      const actualCount = Array.isArray(body.data) ? body.data.length : 0;
+      throw new EmbeddingApiError(
+        "invalid-response",
+        `向量 API 返回 ${actualCount} 条结果，预期 ${items.length} 条。服务响应不完整，当前批次未写入。`
+      );
+    }
+    const byIndex = new Map<number, number[]>();
+    for (let position = 0; position < body.data.length; position += 1) {
+      const rawEntry = body.data[position];
+      if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+        throw new EmbeddingApiError("invalid-response", `向量 API 第 ${position + 1} 条结果格式无效。当前批次未写入。`);
+      }
+      const entry = rawEntry as { embedding?: unknown; index?: unknown };
+      const resultIndex = entry.index ?? position;
+      if (typeof resultIndex !== "number" || !Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= items.length) {
+        throw new EmbeddingApiError("invalid-response", `向量 API 第 ${position + 1} 条结果索引无效。当前批次未写入。`);
+      }
+      const index = Number(resultIndex);
+      if (byIndex.has(index)) {
+        throw new EmbeddingApiError("invalid-response", `向量 API 返回了重复索引 ${index}。当前批次未写入。`);
+      }
+      if (!Array.isArray(entry.embedding)) {
+        throw new EmbeddingApiError("invalid-response", `向量 API 第 ${position + 1} 条结果缺少向量。当前批次未写入。`);
+      }
+      byIndex.set(index, entry.embedding as number[]);
+    }
     return items.map((item, index) => {
       const vector = byIndex.get(index);
       if (!Array.isArray(vector) || vector.length !== this.fingerprint.dimension) {
@@ -132,10 +171,10 @@ export class DashScopeEmbeddingProvider {
   }
 }
 
-function classifyHttpError(status: number, body: EmbeddingResponse): EmbeddingApiError {
+function classifyHttpError(status: number, body: EmbeddingResponse, sensitiveValues: string[]): EmbeddingApiError {
   const code = stringValue(body.error?.code ?? body.code);
   const requestId = stringValue(body.request_id ?? body.requestId);
-  const detail = safeDetail(body.error?.message ?? body.message ?? "服务未返回错误详情");
+  const detail = safeDetail(body.error?.message ?? body.message ?? "服务未返回错误详情", sensitiveValues);
   const signature = `${code ?? ""} ${body.error?.type ?? ""} ${detail}`;
   const metadata = [
     `HTTP ${status}`,
@@ -215,9 +254,12 @@ function isRateLimited(value: string): boolean {
   return /throttling[\s_.-]*(rate|allocation|burst)[\s_.-]*quota|insufficient[\s_.-]*quota|limit[\s_.-]*(requests|burst[\s_.-]*rate)|allocated[\s_.-]*quota[\s_.-]*exceeded/i.test(value);
 }
 
-function safeDetail(value: unknown): string {
+function safeDetail(value: unknown, sensitiveValues: string[] = []): string {
   const text = value instanceof Error ? value.message : String(value);
-  const normalized = text.replace(/\s+/g, " ").trim();
+  let normalized = text.replace(/\s+/g, " ").trim();
+  for (const sensitive of sensitiveValues) {
+    if (sensitive) normalized = normalized.replaceAll(sensitive, "[REDACTED]");
+  }
   return normalized.length <= 500 ? normalized : `${normalized.slice(0, 499)}…`;
 }
 

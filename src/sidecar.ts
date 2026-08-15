@@ -43,7 +43,11 @@ export class SemanticSidecar extends EventEmitter {
   private readyPromise: Promise<void> | null = null;
   private readyResolve: (() => void) | null = null;
   private readyReject: ((error: Error) => void) | null = null;
+  private stoppedPromise: Promise<void> = Promise.resolve();
+  private stoppedResolve: (() => void) | null = null;
   private stderr = "";
+  private ready = false;
+  private expectedDimension = 0;
 
   get running(): boolean {
     return this.child !== null;
@@ -51,7 +55,13 @@ export class SemanticSidecar extends EventEmitter {
 
   async start(options: SidecarOptions): Promise<void> {
     if (this.child && this.readyPromise) return this.readyPromise;
+    validateSidecarOptions(options);
     this.stderr = "";
+    this.ready = false;
+    this.expectedDimension = options.dimension;
+    this.stoppedPromise = new Promise<void>((resolve) => {
+      this.stoppedResolve = resolve;
+    });
     const args = [
       options.scriptPath,
       "serve",
@@ -98,9 +108,11 @@ export class SemanticSidecar extends EventEmitter {
     this.child.on("close", (code) => {
       clearTimeout(readyTimer);
       const hadPending = this.pending.size > 0;
-      const error = code === 0 && !hadPending
-        ? null
-        : new Error(`语义侧车退出，代码 ${code}。${hadPending ? "仍有未完成请求。" : ""}${this.stderr.trim() ? `\n${this.stderr.trim()}` : ""}`);
+      const error = !this.ready
+        ? new Error(`语义侧车在完成 ready 握手前退出，代码 ${code}。${this.stderr.trim() ? `\n${this.stderr.trim()}` : ""}`)
+        : code === 0 && !hadPending
+          ? null
+          : new Error(`语义侧车退出，代码 ${code}。${hadPending ? "仍有未完成请求。" : ""}${this.stderr.trim() ? `\n${this.stderr.trim()}` : ""}`);
       if (error) {
         this.failReady(error);
         this.rejectAll(error);
@@ -109,7 +121,10 @@ export class SemanticSidecar extends EventEmitter {
       this.readyPromise = null;
       this.readyResolve = null;
       this.readyReject = null;
+      this.ready = false;
       this.emit("stopped", { code, error });
+      this.stoppedResolve?.();
+      this.stoppedResolve = null;
     });
     return this.readyPromise;
   }
@@ -123,11 +138,17 @@ export class SemanticSidecar extends EventEmitter {
 
   async stop(): Promise<void> {
     if (!this.child) return;
+    const stopped = this.stoppedPromise;
     try {
       await this.request({ op: "shutdown" }, 15_000);
     } catch {
       this.terminate();
     }
+    await stopped;
+  }
+
+  async waitForStopped(): Promise<void> {
+    await this.stoppedPromise;
   }
 
   terminate(): void {
@@ -156,11 +177,27 @@ export class SemanticSidecar extends EventEmitter {
     try {
       message = JSON.parse(line) as SidecarResponse;
     } catch {
-      this.emit("log", `无法解析侧车输出：${line}\n`);
+      const error = new Error(`无法解析侧车协议输出：${line.slice(0, 500)}`);
+      this.emit("log", `${error.message}\n`);
+      if (!this.ready) this.failReady(error);
+      this.rejectAll(error);
+      this.terminate();
       return;
     }
     if (message.event === "ready") {
+      if (message.protocol !== 1 || message.dimension !== this.expectedDimension) {
+        const error = new Error(
+          `语义侧车握手不兼容：协议 ${String(message.protocol)}，维度 ${String(message.dimension)}；` +
+          `预期协议 1，维度 ${this.expectedDimension}。`
+        );
+        clearTimeout(readyTimer);
+        this.failReady(error);
+        this.rejectAll(error);
+        this.terminate();
+        return;
+      }
       clearTimeout(readyTimer);
+      this.ready = true;
       this.readyResolve?.();
       this.emit("ready", message);
       return;
@@ -188,6 +225,14 @@ export class SemanticSidecar extends EventEmitter {
     }
     this.pending.clear();
   }
+}
+
+function validateSidecarOptions(options: SidecarOptions): void {
+  if (!options.pythonPath.trim() || !options.scriptPath.trim()) throw new Error("语义侧车的 Python 和脚本路径不能为空。");
+  if (!Number.isInteger(options.dimension) || options.dimension <= 0) throw new Error("本地向量维度必须是正整数。");
+  if (!Number.isInteger(options.batchSize) || options.batchSize <= 0) throw new Error("本地批量大小必须是正整数。");
+  if (!Number.isInteger(options.maxTokens) || options.maxTokens <= 0) throw new Error("本地最大 token 数必须是正整数。");
+  if (!Number.isFinite(options.idleSeconds) || options.idleSeconds <= 0) throw new Error("本地空闲卸载时间必须大于 0。");
 }
 
 export async function runProcess(

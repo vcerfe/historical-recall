@@ -23,6 +23,7 @@ import {
   dailyWriteDecision,
   dailyRelativePath,
   extractMeaningfulBody,
+  extractCompleteMeaningfulBody,
   formatSemanticSyncProgress,
   hasRecallBlock,
   isPathExcluded,
@@ -563,8 +564,8 @@ export default class HistoricalRecallPlugin extends Plugin {
           text: profile.semanticText
         }));
         const applied = local
-          ? run.store.applyResults(await this.sidecar.encode(items), this.profiles, run.fingerprintKey)
-          : run.store.applyVectors(await provider!.encode(items), this.profiles, run.fingerprintKey);
+          ? run.store.applyResults(await this.sidecar.encode(items), items, this.profiles, run.fingerprintKey)
+          : run.store.applyVectors(await provider!.encode(items), items, this.profiles, run.fingerprintKey);
         if (applied !== batch.length) {
           throw new Error(`本批计划写入 ${batch.length} 篇，实际写入 ${applied} 篇。`);
         }
@@ -1012,7 +1013,7 @@ export default class HistoricalRecallPlugin extends Plugin {
       const frontmatter = (cache?.frontmatter ?? {}) as Record<string, unknown>;
       const indexEntry = contentState.files?.[normalizeVaultPath(file.path)];
       if (indexEntry?.file_status && indexEntry.file_status !== "present") continue;
-      const fullMeaningfulBody = extractMeaningfulBody(content, 1_000_000);
+      const fullMeaningfulBody = extractCompleteMeaningfulBody(content);
       const temporarySummary = !isUsableIndexSummary(indexEntry?.summary, indexEntry?.summary_status);
       const summary = temporarySummary
         ? (extractMeaningfulBody(content, 1000) || `${indexEntry?.title ?? file.basename}（暂无有效正文摘要）`)

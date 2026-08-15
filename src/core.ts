@@ -38,7 +38,11 @@ export function stripRecallManagedBlock(content: string): string {
   const start = content.indexOf(RECALL_BEGIN);
   if (start < 0) return content.replace(new RegExp(`^${escapeRegExp(RECALL_ANCHOR)}\\s*$`, "gm"), "");
   const end = content.indexOf(RECALL_END, start + RECALL_BEGIN.length);
-  if (end < 0) return content.slice(0, start);
+  if (end < 0) {
+    return content
+      .replace(RECALL_BEGIN, "")
+      .replace(new RegExp(`^${escapeRegExp(RECALL_ANCHOR)}\\s*$`, "gm"), "");
+  }
   const after = end + RECALL_END.length;
   return `${content.slice(0, start)}${content.slice(after)}`
     .replace(new RegExp(`^${escapeRegExp(RECALL_ANCHOR)}\\s*$`, "gm"), "")
@@ -51,6 +55,10 @@ export function stripFrontmatter(content: string): string {
 }
 
 export function extractMeaningfulBody(content: string, maxChars = 1600): string {
+  return clipText(extractCompleteMeaningfulBody(content), maxChars);
+}
+
+export function extractCompleteMeaningfulBody(content: string): string {
   const cleaned = stripFrontmatter(stripRecallManagedBlock(content))
     .replace(/<%[\s\S]*?%>/g, "")
     .replace(/```[\s\S]*?```/g, " ")
@@ -64,7 +72,7 @@ export function extractMeaningfulBody(content: string, maxChars = 1600): string 
     .filter((line) => !/^- \[ \]\s*$/.test(line))
     .filter((line) => line !== "---")
     .filter((line) => !/^(?:待补充|待总结|TBD|TODO)$/i.test(line));
-  return clipText(lines.join("\n"), maxChars);
+  return clipText(lines.join("\n"), Number.POSITIVE_INFINITY);
 }
 
 export function buildSemanticText(
@@ -197,6 +205,7 @@ export function coalesceDailyRefreshSchedule(
 
 export function selectRecommendations(input: ScoringInput): Recommendation[] {
   const now = startOfLocalDay(input.date).getTime();
+  const todayOrdinal = localDayOrdinal(input.date);
   const today = localDateKey(input.date);
   const eventState = aggregateEvents(input.events, now);
   const recentDCount = input.events
@@ -205,12 +214,12 @@ export function selectRecommendations(input: ScoringInput): Recommendation[] {
     .filter((event) => event.importance === "D").length;
   const eligible = input.profiles.filter((profile) => {
     if (profile.path === input.currentDailyPath) return false;
-    if (now - reliableProfileTime(profile) < 14 * DAY_MS) return false;
+    if (todayOrdinal - localDayOrdinal(new Date(reliableProfileTime(profile))) < 14) return false;
     const state = eventState.get(profile.path);
     if (state?.outdated) return false;
     if ((state?.snoozedUntil ?? 0) > now) return false;
     const cooldownAt = Math.max(state?.lastExposed ?? 0, state?.lastOpened ?? 0);
-    if (cooldownAt && now - cooldownAt < input.exposureCooldownDays * DAY_MS) return false;
+    if (cooldownAt && calendarDaysBetween(now, cooldownAt) < input.exposureCooldownDays) return false;
     if (profile.importance === "D" && recentDCount >= 1) return false;
     return true;
   });
@@ -220,8 +229,9 @@ export function selectRecommendations(input: ScoringInput): Recommendation[] {
   const selected: Recommendation[] = [];
   const contextSignals = buildContextSignals(input.events, input.vectors, now);
   const inspiringPaths = input.events
-    .filter((event) => event.type === "feedback" && event.feedback === "inspiring")
+    .filter((event) => event.type === "feedback")
     .slice(-30)
+    .filter((event) => event.feedback === "inspiring")
     .map((event) => event.path);
 
   const laneRankers: Array<[RecommendationLane, () => ScoredCandidate[]]> = [
@@ -390,7 +400,7 @@ function rankImportantOverdue(
     const target = IMPORTANCE_TARGET_DAYS[profile.importance];
     const state = states.get(profile.path);
     const baseAt = state?.lastOpened || reliableProfileTime(profile);
-    const elapsed = Math.max(0, (now - baseAt) / DAY_MS);
+    const elapsed = Math.max(0, calendarDaysBetween(now, baseAt));
     const urgency = elapsed / target;
     if (urgency < 0.7) return [];
     const importanceBoost = profile.importance === "S" ? 0.22 : profile.importance === "A" ? 0.16 : profile.importance === "B" ? 0.08 : 0;
@@ -426,7 +436,7 @@ function rankExploration(
       reason = "跨目录的语义连接";
     } else if (modeRoll < 0.8) {
       const lastSeen = Math.max(state?.lastOpened ?? 0, state?.lastExposed ?? 0, reliableProfileTime(profile));
-      score = Math.min(3, Math.max(0, (now - lastSeen) / DAY_MS) / 365) + rng() * 0.05;
+      score = Math.min(3, Math.max(0, calendarDaysBetween(now, lastSeen)) / 365) + rng() * 0.05;
       reason = "很久没有再次遇见";
     } else {
       score = rng();
@@ -449,7 +459,7 @@ function rankFallback(
   return profiles.map((profile) => {
     const state = states.get(profile.path);
     const unseenAt = Math.max(state?.lastOpened ?? 0, state?.lastExposed ?? 0, reliableProfileTime(profile));
-    const unseen = Math.min(1.5, Math.max(0, (now - unseenAt) / DAY_MS) / 365);
+    const unseen = Math.min(1.5, Math.max(0, calendarDaysBetween(now, unseenAt)) / 365);
     const importance = profile.importance === "S" ? 0.35 : profile.importance === "A" ? 0.25 : profile.importance === "B" ? 0.15 : 0.05;
     return {
       profile,
@@ -529,7 +539,8 @@ export function upsertRecallBlock(content: string, block: string, replaceExistin
 }
 
 export function hasRecallBlock(content: string): boolean {
-  return content.includes(RECALL_BEGIN) && content.includes(RECALL_END);
+  const start = content.indexOf(RECALL_BEGIN);
+  return start >= 0 && content.indexOf(RECALL_END, start + RECALL_BEGIN.length) >= 0;
 }
 
 export function dailyWriteDecision(
@@ -623,8 +634,17 @@ function startOfLocalDay(date: Date): Date {
 }
 
 function dayOfYear(date: Date): number {
-  const start = new Date(date.getFullYear(), 0, 1);
-  return Math.floor((startOfLocalDay(date).getTime() - start.getTime()) / DAY_MS) + 1;
+  const start = Date.UTC(date.getFullYear(), 0, 1);
+  const current = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  return Math.floor((current - start) / DAY_MS) + 1;
+}
+
+function localDayOrdinal(date: Date): number {
+  return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / DAY_MS);
+}
+
+function calendarDaysBetween(later: number, earlier: number): number {
+  return localDayOrdinal(new Date(later)) - localDayOrdinal(new Date(earlier));
 }
 
 function circularDayDifference(a: number, b: number, days: number): number {
