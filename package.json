@@ -1,0 +1,20 @@
+{
+  "name": "historical-recall",
+  "version": "2.0.1",
+  "private": true,
+  "description": "Rediscover past notes daily with local links, tags and reading history.",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "build": "node build.mjs",
+    "verify": "npm run check && npm test && npm run build && node --check release/main.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "tsx": "^4.19.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "^1.13.0",
+    "@types/node": "^22.15.0"
+  },
+  "license": "MIT"
+}

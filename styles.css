@@ -1,0 +1,76 @@
+.standalone-pane {
+  padding: var(--size-4-4);
+  overflow-y: auto;
+  height: 100%;
+}
+.standalone-pane .sp-actions,
+.sp-dialog .sp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 12px;
+  align-items: center;
+}
+.standalone-pane .sp-card,
+.sp-dialog .sp-card {
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: 14px;
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.standalone-pane .sp-meta,
+.sp-dialog .sp-meta {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.standalone-pane .sp-card h4,
+.sp-dialog .sp-card h4 {
+  margin: 8px 0;
+  line-height: 1.5;
+}
+.sp-dialog .sp-field,
+.standalone-pane .sp-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block: 14px;
+}
+.sp-dialog .sp-field input[type='text'],
+.sp-dialog .sp-field select,
+.standalone-pane .sp-field input[type='text'] {
+  width: min(100%, 260px);
+}
+.sp-dialog pre,
+.standalone-pane pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 38vh;
+  overflow: auto;
+  font: inherit;
+  background: var(--background-secondary);
+  padding: 10px;
+}
+.standalone-pane textarea,
+.sp-dialog textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 88px;
+}
+.standalone-pane progress {
+  width: 100%;
+  accent-color: var(--interactive-accent);
+}
+.standalone-pane .sp-tag {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  color: var(--text-accent);
+}
+.standalone-pane .sp-card p {
+  line-height: 1.6;
+  margin: 8px 0;
+}

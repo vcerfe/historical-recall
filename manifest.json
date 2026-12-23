@@ -1,0 +1,9 @@
+{
+  "id": "historical-recall",
+  "name": "Historical Recall",
+  "version": "2.0.1",
+  "minAppVersion": "1.13.0",
+  "description": "Rediscover past notes daily with local links, tags and reading history.",
+  "author": "Historical Recall Contributors",
+  "isDesktopOnly": true
+}
